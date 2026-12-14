@@ -1,5 +1,8 @@
 import type { AppConfig } from "../config";
-import { listAbsencesOverlappingRangeForChannel } from "../db/absence-repository";
+import {
+  listAbsencesOverlappingRangeForChannel,
+  listAbsencesOverlappingRangeForUsers
+} from "../db/absence-repository";
 import { checkDbSchema } from "../db/schema-check";
 import {
   flattenAbsenceCalendarDayGroups,
@@ -8,6 +11,7 @@ import {
 import {
   formatAbsenceRangeValidationError,
   isSlackChannelId,
+  isSlackUsergroupId,
   validateAbsenceRange,
   type AbsenceRangeValidationError
 } from "../domain/absence-range";
@@ -15,17 +19,30 @@ import { getJstDateParts } from "../domain/jst-date";
 import { deliverAdminEphemeralReply } from "./admin-format";
 import { splitLinesByTextMax } from "./message-text-split";
 import { slackApi } from "./api";
+import {
+  listActiveUsergroups,
+  listUsergroupMembers,
+  type SlackUsergroupOption
+} from "./usergroup";
 
 export const ABSENCE_CALENDAR_MODAL_CALLBACK_ID = "pasr_absence_calendar";
+export const CALENDAR_TARGET_TYPE_ACTION_ID = "calendar_target_type";
+export const CALENDAR_USERGROUP_SELECT_ACTION_ID = "calendar_usergroup_select";
 
 export const CALENDAR_DM_TEXT_MAX = 12_000;
 export const CALENDAR_DM_MAX_THREAD_MESSAGES = 40;
 const CALENDAR_DM_TRUNCATION_NOTICE = "… 以降は表示を省略しました";
 const CALENDAR_DM_PART_LABEL_FIT_PREFIX = "_999/999_\n";
+const SLACK_STATIC_SELECT_MAX_OPTIONS = 100;
+const SLACK_OPTION_TEXT_MAX = 75;
 
+export const TARGET_TYPE_BLOCK_ID = "target_type_block";
 export const START_BLOCK_ID = "start_block";
 export const END_BLOCK_ID = "end_block";
 export const CHANNEL_BLOCK_ID = "channel_block";
+export const USERGROUP_BLOCK_ID = "usergroup_block";
+
+export type CalendarTargetType = "channel" | "usergroup";
 
 const absenceRangeErrorBlockId = (error: AbsenceRangeValidationError): string => {
   switch (error) {
@@ -41,6 +58,8 @@ const absenceRangeErrorBlockId = (error: AbsenceRangeValidationError): string =>
 type AbsenceCalendarMetadata = {
   userId: string;
   responseUrl: string;
+  targetType?: CalendarTargetType;
+  initialChannelId?: string;
 };
 
 type SlackInteractionPayload = {
@@ -48,7 +67,12 @@ type SlackInteractionPayload = {
   trigger_id?: string;
   response_url?: string;
   user?: { id?: string };
+  actions?: Array<{
+    action_id?: string;
+    selected_option?: { value?: string };
+  }>;
   view?: {
+    id?: string;
     callback_id?: string;
     private_metadata?: string;
     state?: {
@@ -91,13 +115,28 @@ const parseSelectedChannel = (value: unknown): string => {
   return typeof selected === "string" ? selected : "";
 };
 
+const parseSelectedOptionValue = (value: unknown): string => {
+  const record = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+  const option =
+    record?.selected_option && typeof record.selected_option === "object"
+      ? (record.selected_option as Record<string, unknown>)
+      : null;
+  return typeof option?.value === "string" ? option.value : "";
+};
+
+const parseTargetType = (value: string | undefined): CalendarTargetType =>
+  value === "usergroup" ? "usergroup" : "channel";
+
 const parseAbsenceCalendarMetadata = (raw: string): AbsenceCalendarMetadata | undefined => {
   try {
     const parsed = JSON.parse(raw) as Partial<AbsenceCalendarMetadata>;
     if (!parsed?.userId) return undefined;
     return {
       userId: parsed.userId,
-      responseUrl: parsed.responseUrl ?? ""
+      responseUrl: parsed.responseUrl ?? "",
+      targetType: parsed.targetType === "usergroup" ? "usergroup" : "channel",
+      initialChannelId:
+        typeof parsed.initialChannelId === "string" ? parsed.initialChannelId : undefined
     };
   } catch {
     return undefined;
@@ -139,20 +178,35 @@ const buildCalendarThreadTexts = (lines: string[]): { threadTexts: string[]; tru
   };
 };
 
+export type AbsenceCalendarDmDeliveryParams =
+  | {
+      targetType?: "channel";
+      channelId: string;
+      from: string;
+      to: string;
+      todayJst: string;
+    }
+  | {
+      targetType: "usergroup";
+      usergroupId: string;
+      from: string;
+      to: string;
+      todayJst: string;
+    };
+
 export const buildAbsenceCalendarDmDelivery = async (
   config: AppConfig,
-  params: {
-    channelId: string;
-    from: string;
-    to: string;
-    todayJst: string;
-  }
+  params: AbsenceCalendarDmDeliveryParams
 ): Promise<AbsenceCalendarDmDelivery | string> => {
   const validation = validateAbsenceRange(params.from, params.to, params.todayJst);
   if (!validation.ok) {
     return formatAbsenceRangeValidationError(validation.error);
   }
-  if (!isSlackChannelId(params.channelId)) {
+  if (params.targetType === "usergroup") {
+    if (!isSlackUsergroupId(params.usergroupId)) {
+      return "ユーザグループの指定が正しくありません。";
+    }
+  } else if (!isSlackChannelId(params.channelId)) {
     return "チャンネルの指定が正しくありません。";
   }
 
@@ -161,14 +215,40 @@ export const buildAbsenceCalendarDmDelivery = async (
     return "データベースの準備が完了していません。";
   }
 
-  const records = await listAbsencesOverlappingRangeForChannel(
-    config,
-    params.from,
-    params.to,
-    params.channelId
-  );
+  let records;
+  let headerBase: string;
+  if (params.targetType === "usergroup") {
+    let memberIds: string[];
+    try {
+      memberIds = await listUsergroupMembers(config, params.usergroupId);
+    } catch (error) {
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "calendar_usergroup_members_failed",
+          usergroup_id: params.usergroupId,
+          message: error instanceof Error ? error.message : String(error)
+        })
+      );
+      return "ユーザグループのメンバー取得に失敗しました。";
+    }
+    records = await listAbsencesOverlappingRangeForUsers(
+      config,
+      params.from,
+      params.to,
+      memberIds
+    );
+    headerBase = `<!subteam^${params.usergroupId}> の不在カレンダー (${params.from} 〜 ${params.to} JST)`;
+  } else {
+    records = await listAbsencesOverlappingRangeForChannel(
+      config,
+      params.from,
+      params.to,
+      params.channelId
+    );
+    headerBase = `<#${params.channelId}> の不在カレンダー (${params.from} 〜 ${params.to} JST)`;
+  }
   const totalCount = records.length;
-  const headerBase = `<#${params.channelId}> の不在カレンダー (${params.from} 〜 ${params.to} JST)`;
   if (totalCount === 0) {
     return {
       parentText: `${headerBase}: 0件\n（該当なし）`,
@@ -285,20 +365,105 @@ export const deliverAbsenceCalendarToDm = async (
   return { parentOk, threadSent, threadFailed, truncated, emptyResult };
 };
 
+const formatUsergroupOptionText = (group: SlackUsergroupOption): string => {
+  const raw =
+    group.name && group.name !== group.handle ? `@${group.handle} (${group.name})` : `@${group.handle}`;
+  if (raw.length <= SLACK_OPTION_TEXT_MAX) return raw;
+  return `${raw.slice(0, SLACK_OPTION_TEXT_MAX - 1)}…`;
+};
+
 export const buildAbsenceCalendarModalView = (params: {
   userId: string;
   responseUrl: string;
   todayJst: string;
   initialChannelId?: string;
+  targetType?: CalendarTargetType;
+  usergroups?: SlackUsergroupOption[];
+  usergroupsFetchFailed?: boolean;
+  initialFrom?: string;
+  initialTo?: string;
 }): Record<string, unknown> => {
-  const channelElement: Record<string, unknown> = {
-    type: "conversations_select",
-    action_id: "notify_channel_select",
-    placeholder: { type: "plain_text", text: "通知チャンネルを選択" },
-    filter: { include: ["public", "private"] }
+  const targetType: CalendarTargetType = params.targetType ?? "channel";
+  const initialFrom = params.initialFrom || params.todayJst;
+  const initialTo = params.initialTo || params.todayJst;
+
+  const channelTargetOption = {
+    text: { type: "plain_text", text: "通知チャンネル" },
+    value: "channel"
   };
-  if (params.initialChannelId && isSlackChannelId(params.initialChannelId)) {
-    channelElement.initial_conversation = params.initialChannelId;
+  const usergroupTargetOption = {
+    text: { type: "plain_text", text: "ユーザグループ" },
+    value: "usergroup"
+  };
+
+  const contextText =
+    targetType === "usergroup"
+      ? "選んだユーザグループのメンバーの*予定*をすべて表示します（通知先問わず）。終了済みの予定は日次削除のため一覧に出ません。開始日は今日以降、最大 92 日です。結果は PASR Bot の DM に送られます（本人のみ・後から見返せます）。"
+      : "通知チャンネルに届け先指定された*予定*のみ表示します。終了済みの予定は日次削除のため一覧に出ません。開始日は今日以降、最大 92 日です。結果は PASR Bot の DM に送られます（本人のみ・後から見返せます）。";
+
+  const targetBlocks: Array<Record<string, unknown>> = [];
+  if (targetType === "usergroup") {
+    const allGroups = params.usergroups ?? [];
+    const groups = allGroups.slice(0, SLACK_STATIC_SELECT_MAX_OPTIONS);
+    if (params.usergroupsFetchFailed) {
+      targetBlocks.push({
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: "ユーザグループ一覧の取得に失敗しました。しばらくしてから再度お試しください。"
+        }
+      });
+    } else if (groups.length > 0) {
+      targetBlocks.push({
+        type: "input",
+        block_id: USERGROUP_BLOCK_ID,
+        label: { type: "plain_text", text: "ユーザグループ" },
+        element: {
+          type: "static_select",
+          action_id: CALENDAR_USERGROUP_SELECT_ACTION_ID,
+          placeholder: { type: "plain_text", text: "ユーザグループを選択" },
+          options: groups.map((group) => ({
+            text: { type: "plain_text", text: formatUsergroupOptionText(group) },
+            value: group.id
+          }))
+        }
+      });
+      if (allGroups.length > SLACK_STATIC_SELECT_MAX_OPTIONS) {
+        targetBlocks.push({
+          type: "context",
+          elements: [
+            {
+              type: "mrkdwn",
+              text: `ユーザグループ数が上限（${SLACK_STATIC_SELECT_MAX_OPTIONS}件）を超えているため、先頭 ${SLACK_STATIC_SELECT_MAX_OPTIONS} 件のみ表示しています。`
+            }
+          ]
+        });
+      }
+    } else {
+      targetBlocks.push({
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: "利用可能なユーザグループが見つかりませんでした。"
+        }
+      });
+    }
+  } else {
+    const channelElement: Record<string, unknown> = {
+      type: "conversations_select",
+      action_id: "notify_channel_select",
+      placeholder: { type: "plain_text", text: "通知チャンネルを選択" },
+      filter: { include: ["public", "private"] }
+    };
+    if (params.initialChannelId && isSlackChannelId(params.initialChannelId)) {
+      channelElement.initial_conversation = params.initialChannelId;
+    }
+    targetBlocks.push({
+      type: "input",
+      block_id: CHANNEL_BLOCK_ID,
+      label: { type: "plain_text", text: "通知チャンネル" },
+      element: channelElement
+    });
   }
 
   return {
@@ -306,7 +471,9 @@ export const buildAbsenceCalendarModalView = (params: {
     callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
     private_metadata: JSON.stringify({
       userId: params.userId,
-      responseUrl: params.responseUrl
+      responseUrl: params.responseUrl,
+      targetType,
+      initialChannelId: params.initialChannelId
     }),
     title: { type: "plain_text", text: "不在カレンダー" },
     submit: { type: "plain_text", text: "表示" },
@@ -317,9 +484,21 @@ export const buildAbsenceCalendarModalView = (params: {
         elements: [
           {
             type: "mrkdwn",
-            text: "通知チャンネルに届け先指定された*予定*のみ表示します。終了済みの予定は日次削除のため一覧に出ません。開始日は今日以降、最大 92 日です。結果は PASR Bot の DM に送られます（本人のみ・後から見返せます）。"
+            text: contextText
           }
         ]
+      },
+      {
+        type: "input",
+        block_id: TARGET_TYPE_BLOCK_ID,
+        dispatch_action: true,
+        label: { type: "plain_text", text: "表示対象" },
+        element: {
+          type: "radio_buttons",
+          action_id: CALENDAR_TARGET_TYPE_ACTION_ID,
+          initial_option: targetType === "usergroup" ? usergroupTargetOption : channelTargetOption,
+          options: [channelTargetOption, usergroupTargetOption]
+        }
       },
       {
         type: "input",
@@ -328,7 +507,7 @@ export const buildAbsenceCalendarModalView = (params: {
         element: {
           type: "datepicker",
           action_id: "start_date",
-          initial_date: params.todayJst,
+          initial_date: initialFrom,
           placeholder: { type: "plain_text", text: "開始日を選択" }
         }
       },
@@ -339,16 +518,11 @@ export const buildAbsenceCalendarModalView = (params: {
         element: {
           type: "datepicker",
           action_id: "end_date",
-          initial_date: params.todayJst,
+          initial_date: initialTo,
           placeholder: { type: "plain_text", text: "終了日を選択" }
         }
       },
-      {
-        type: "input",
-        block_id: CHANNEL_BLOCK_ID,
-        label: { type: "plain_text", text: "通知チャンネル" },
-        element: channelElement
-      }
+      ...targetBlocks
     ]
   };
 };
@@ -375,6 +549,64 @@ export const openAbsenceCalendarModal = async (
   );
 };
 
+const handleAbsenceCalendarTargetTypeChange = (
+  config: AppConfig,
+  payload: SlackInteractionPayload
+): AbsenceCalendarInteractionResult => {
+  const metadata = parseAbsenceCalendarMetadata(payload.view?.private_metadata ?? "");
+  const viewId = payload.view?.id ?? "";
+  if (!metadata || !viewId) {
+    return { ok: true };
+  }
+  const actorUserId = payload.user?.id ?? "";
+  if (actorUserId !== metadata.userId) {
+    return { ok: true };
+  }
+
+  const action = payload.actions?.[0];
+  const nextTargetType = parseTargetType(action?.selected_option?.value);
+  const values = payload.view?.state?.values ?? {};
+  const currentFrom = parseDateValue(values[START_BLOCK_ID]?.start_date);
+  const currentTo = parseDateValue(values[END_BLOCK_ID]?.end_date);
+  const currentChannel = parseSelectedChannel(values[CHANNEL_BLOCK_ID]?.notify_channel_select);
+  const initialChannelId = currentChannel || metadata.initialChannelId;
+
+  return {
+    ok: true,
+    followUp: async () => {
+      try {
+        const { day: todayJst } = getJstDateParts();
+        const usergroupList =
+          nextTargetType === "usergroup" ? await listActiveUsergroups(config) : undefined;
+        await slackApi.updateModal(
+          config,
+          viewId,
+          buildAbsenceCalendarModalView({
+            userId: metadata.userId,
+            responseUrl: metadata.responseUrl,
+            todayJst,
+            initialChannelId,
+            targetType: nextTargetType,
+            usergroups: usergroupList?.ok ? usergroupList.usergroups : undefined,
+            usergroupsFetchFailed: usergroupList ? !usergroupList.ok : false,
+            initialFrom: currentFrom || todayJst,
+            initialTo: currentTo || todayJst
+          })
+        );
+      } catch (error) {
+        console.warn(
+          JSON.stringify({
+            level: "warn",
+            event: "calendar_modal_update_failed",
+            user_id: metadata.userId,
+            message: error instanceof Error ? error.message : String(error)
+          })
+        );
+      }
+    }
+  };
+};
+
 const handleAbsenceCalendarSubmission = async (
   config: AppConfig,
   payload: SlackInteractionPayload
@@ -393,9 +625,14 @@ const handleAbsenceCalendarSubmission = async (
   }
 
   const values = payload.view?.state?.values ?? {};
+  const selectedTargetType = parseSelectedOptionValue(
+    values[TARGET_TYPE_BLOCK_ID]?.[CALENDAR_TARGET_TYPE_ACTION_ID]
+  );
+  const targetType: CalendarTargetType = selectedTargetType
+    ? parseTargetType(selectedTargetType)
+    : (metadata.targetType ?? "channel");
   const from = parseDateValue(values[START_BLOCK_ID]?.start_date);
   const to = parseDateValue(values[END_BLOCK_ID]?.end_date);
-  const channelId = parseSelectedChannel(values[CHANNEL_BLOCK_ID]?.notify_channel_select);
   const { day: todayJst } = getJstDateParts();
 
   const rangeValidation = validateAbsenceRange(from, to, todayJst);
@@ -406,11 +643,47 @@ const handleAbsenceCalendarSubmission = async (
       errorBlockId: absenceRangeErrorBlockId(rangeValidation.error)
     };
   }
-  if (!isSlackChannelId(channelId)) {
-    return {
-      ok: false,
-      error: "通知チャンネルを選択してください。",
-      errorBlockId: CHANNEL_BLOCK_ID
+
+  let deliveryParams: AbsenceCalendarDmDeliveryParams;
+  if (targetType === "usergroup") {
+    const usergroupId = parseSelectedOptionValue(
+      values[USERGROUP_BLOCK_ID]?.[CALENDAR_USERGROUP_SELECT_ACTION_ID]
+    );
+    if (!isSlackUsergroupId(usergroupId)) {
+      const hasUsergroupSelect = Boolean(values[USERGROUP_BLOCK_ID]);
+      return {
+        ok: false,
+        error: hasUsergroupSelect
+          ? "ユーザグループを選択してください。"
+          : "ユーザグループを選択できません。表示が切り替わるまで待つか、通知チャンネルを選択してください。",
+        errorBlockId: hasUsergroupSelect ? USERGROUP_BLOCK_ID : TARGET_TYPE_BLOCK_ID
+      };
+    }
+    deliveryParams = {
+      targetType: "usergroup",
+      usergroupId,
+      from,
+      to,
+      todayJst
+    };
+  } else {
+    const channelId = parseSelectedChannel(values[CHANNEL_BLOCK_ID]?.notify_channel_select);
+    if (!isSlackChannelId(channelId)) {
+      const hasChannelSelect = Boolean(values[CHANNEL_BLOCK_ID]);
+      return {
+        ok: false,
+        error: hasChannelSelect
+          ? "通知チャンネルを選択してください。"
+          : "通知チャンネルを選択できません。表示が切り替わるまで待つか、ユーザグループを選択してください。",
+        errorBlockId: hasChannelSelect ? CHANNEL_BLOCK_ID : TARGET_TYPE_BLOCK_ID
+      };
+    }
+    deliveryParams = {
+      targetType: "channel",
+      channelId,
+      from,
+      to,
+      todayJst
     };
   }
 
@@ -420,12 +693,7 @@ const handleAbsenceCalendarSubmission = async (
     ok: true,
     followUp: async () => {
       try {
-        const delivery = await buildAbsenceCalendarDmDelivery(config, {
-          channelId,
-          from,
-          to,
-          todayJst
-        });
+        const delivery = await buildAbsenceCalendarDmDelivery(config, deliveryParams);
         if (typeof delivery === "string") {
           await deliverAdminEphemeralReply(
             config,
@@ -473,6 +741,13 @@ export const handleAbsenceCalendarInteraction = async (
 ): Promise<AbsenceCalendarInteractionResult> => {
   if (payload.type === "view_submission" && payload.view?.callback_id === ABSENCE_CALENDAR_MODAL_CALLBACK_ID) {
     return handleAbsenceCalendarSubmission(config, payload);
+  }
+  if (
+    payload.type === "block_actions" &&
+    payload.view?.callback_id === ABSENCE_CALENDAR_MODAL_CALLBACK_ID &&
+    payload.actions?.[0]?.action_id === CALENDAR_TARGET_TYPE_ACTION_ID
+  ) {
+    return handleAbsenceCalendarTargetTypeChange(config, payload);
   }
   return { ok: true };
 };

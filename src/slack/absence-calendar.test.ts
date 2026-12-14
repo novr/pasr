@@ -2,9 +2,14 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { createAbsence } from "../db/absence-repository";
 import { createMockKv, createTestConfig } from "../test/mock-kv";
 
-const { openDirectMessageMock, postChannelMessageMock } = vi.hoisted(() => ({
+const { openDirectMessageMock, postChannelMessageMock, updateModalMock } = vi.hoisted(() => ({
   openDirectMessageMock: vi.fn(async () => "D_DM"),
-  postChannelMessageMock: vi.fn(async () => ({ ts: "123.456" }))
+  postChannelMessageMock: vi.fn(async () => ({ ts: "123.456" })),
+  updateModalMock: vi.fn(
+    async (_config: unknown, _viewId: string, _view: Record<string, unknown>) => ({
+      view: { id: "V1" }
+    })
+  )
 }));
 
 vi.mock("./api", async () => {
@@ -15,8 +20,30 @@ vi.mock("./api", async () => {
       ...actual.slackApi,
       openDirectMessage: openDirectMessageMock,
       postChannelMessage: postChannelMessageMock,
-      openModal: vi.fn(async () => ({ view: { id: "V1" } }))
+      openModal: vi.fn(async () => ({ view: { id: "V1" } })),
+      updateModal: updateModalMock
     }
+  };
+});
+
+const { listActiveUsergroupsMock, listUsergroupMembersMock } = vi.hoisted(() => ({
+  listActiveUsergroupsMock: vi.fn(
+    async (): Promise<
+      { ok: true; usergroups: Array<{ id: string; handle: string; name: string }> } | { ok: false }
+    > => ({
+      ok: true,
+      usergroups: [{ id: "SGROUP1", handle: "dev-team", name: "Dev Team" }]
+    })
+  ),
+  listUsergroupMembersMock: vi.fn(async () => ["U1", "U2"])
+}));
+
+vi.mock("./usergroup", async () => {
+  const actual = await vi.importActual<typeof import("./usergroup")>("./usergroup");
+  return {
+    ...actual,
+    listActiveUsergroups: listActiveUsergroupsMock,
+    listUsergroupMembers: listUsergroupMembersMock
   };
 });
 
@@ -40,11 +67,15 @@ import {
   buildCalendarDmAckMessage,
   CALENDAR_DM_MAX_THREAD_MESSAGES,
   CALENDAR_DM_TEXT_MAX,
+  CALENDAR_TARGET_TYPE_ACTION_ID,
+  CALENDAR_USERGROUP_SELECT_ACTION_ID,
   CHANNEL_BLOCK_ID,
   deliverAbsenceCalendarToDm,
   END_BLOCK_ID,
   handleAbsenceCalendarInteraction,
-  START_BLOCK_ID
+  START_BLOCK_ID,
+  TARGET_TYPE_BLOCK_ID,
+  USERGROUP_BLOCK_ID
 } from "./absence-calendar";
 
 describe("buildAbsenceCalendarDmDelivery", () => {
@@ -288,7 +319,9 @@ describe("buildAbsenceCalendarModalView", () => {
     expect(view.private_metadata).toBe(
       JSON.stringify({
         userId: "U1",
-        responseUrl: "https://hooks.slack.com/commands/1/2/3"
+        responseUrl: "https://hooks.slack.com/commands/1/2/3",
+        targetType: "channel",
+        initialChannelId: "CNOTIFY"
       })
     );
     const blocks = view.blocks as Array<Record<string, unknown>>;
@@ -352,5 +385,298 @@ describe("handleAbsenceCalendarInteraction", () => {
       },
       "Bot DM に不在カレンダーを送りました。"
     );
+  });
+
+  it("updates modal with usergroups when switching target type to usergroup", async () => {
+    updateModalMock.mockClear();
+    listActiveUsergroupsMock.mockClear();
+    const config = createTestConfig(createMockKv());
+
+    const result = await handleAbsenceCalendarInteraction(config, {
+      type: "block_actions",
+      user: { id: "U1" },
+      actions: [
+        {
+          action_id: CALENDAR_TARGET_TYPE_ACTION_ID,
+          selected_option: { value: "usergroup" }
+        }
+      ],
+      view: {
+        id: "V1",
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({
+          userId: "U1",
+          responseUrl: "https://hooks.slack.com/commands/1/2/3",
+          targetType: "channel",
+          initialChannelId: "CNOTIFY"
+        }),
+        state: {
+          values: {
+            [START_BLOCK_ID]: { start_date: { selected_date: "2026-08-06" } },
+            [END_BLOCK_ID]: { end_date: { selected_date: "2026-08-20" } }
+          }
+        }
+      }
+    });
+
+    expect(result.ok).toBe(true);
+    await result.followUp?.();
+    expect(listActiveUsergroupsMock).toHaveBeenCalledWith(config);
+    expect(updateModalMock).toHaveBeenCalledTimes(1);
+    const updatedView = updateModalMock.mock.calls[0]?.[2] as { blocks: Array<{ block_id?: string }> };
+    expect(updatedView.blocks.some((b) => b.block_id === USERGROUP_BLOCK_ID)).toBe(true);
+  });
+
+  it("delivers usergroup calendar including DM-only absences and excluding non-members", async () => {
+    const config = createTestConfig(createMockKv());
+    listUsergroupMembersMock.mockResolvedValueOnce(["U1", "U2"]);
+    await createAbsence(config, {
+      itemId: "A1",
+      targetUser: "U1",
+      startDate: "2026-08-10",
+      endDate: "2026-08-10",
+      notifyChannels: [],
+      notifyUsers: ["U9"]
+    });
+    await createAbsence(config, {
+      itemId: "A2",
+      targetUser: "U3",
+      startDate: "2026-08-10",
+      endDate: "2026-08-10",
+      notifyChannels: ["CNOTIFY"],
+      notifyUsers: []
+    });
+
+    const result = await handleAbsenceCalendarInteraction(config, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({
+          userId: "U1",
+          responseUrl: "https://hooks.slack.com/commands/1/2/3",
+          targetType: "usergroup"
+        }),
+        state: {
+          values: {
+            [TARGET_TYPE_BLOCK_ID]: {
+              [CALENDAR_TARGET_TYPE_ACTION_ID]: { selected_option: { value: "usergroup" } }
+            },
+            [START_BLOCK_ID]: { start_date: { selected_date: "2026-08-05" } },
+            [END_BLOCK_ID]: { end_date: { selected_date: "2026-08-31" } },
+            [USERGROUP_BLOCK_ID]: {
+              [CALENDAR_USERGROUP_SELECT_ACTION_ID]: { selected_option: { value: "SGROUP1" } }
+            }
+          }
+        }
+      }
+    });
+
+    expect(result.ok).toBe(true);
+    await result.followUp?.();
+    expect(postChannelMessageMock).toHaveBeenCalledWith(
+      config,
+      "D_DM",
+      expect.stringContaining("<!subteam^SGROUP1> の不在カレンダー (2026-08-05 〜 2026-08-31 JST): 1件 / 1日")
+    );
+    expect(postChannelMessageMock).toHaveBeenCalledWith(
+      config,
+      "D_DM",
+      expect.stringContaining("<@U1>"),
+      undefined,
+      "123.456"
+    );
+  });
+
+  it("shows error section when usergroups fetch fails during modal switch", async () => {
+    updateModalMock.mockClear();
+    listActiveUsergroupsMock.mockResolvedValueOnce({ ok: false });
+    const config = createTestConfig(createMockKv());
+
+    const result = await handleAbsenceCalendarInteraction(config, {
+      type: "block_actions",
+      user: { id: "U1" },
+      actions: [
+        {
+          action_id: CALENDAR_TARGET_TYPE_ACTION_ID,
+          selected_option: { value: "usergroup" }
+        }
+      ],
+      view: {
+        id: "V1",
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({
+          userId: "U1",
+          responseUrl: "https://hooks.slack.com/commands/1/2/3"
+        }),
+        state: { values: {} }
+      }
+    });
+
+    await result.followUp?.();
+    const updatedView = updateModalMock.mock.calls[0]?.[2] as {
+      blocks: Array<{ type?: string; text?: { text?: string } }>;
+    };
+    expect(
+      updatedView.blocks.some((b) =>
+        b.text?.text?.includes("ユーザグループ一覧の取得に失敗しました")
+      )
+    ).toBe(true);
+  });
+
+  it("ignores block_actions from a different modal callback_id", async () => {
+    updateModalMock.mockClear();
+    const config = createTestConfig(createMockKv());
+
+    const result = await handleAbsenceCalendarInteraction(config, {
+      type: "block_actions",
+      user: { id: "U1" },
+      actions: [
+        {
+          action_id: CALENDAR_TARGET_TYPE_ACTION_ID,
+          selected_option: { value: "usergroup" }
+        }
+      ],
+      view: {
+        id: "V1",
+        callback_id: "other_modal",
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "" }),
+        state: { values: {} }
+      }
+    });
+
+    expect(result.followUp).toBeUndefined();
+    expect(updateModalMock).not.toHaveBeenCalled();
+  });
+
+  it("returns validation error when usergroup is not selected", async () => {
+    const config = createTestConfig(createMockKv());
+
+    const missingSelection = await handleAbsenceCalendarInteraction(config, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "", targetType: "usergroup" }),
+        state: {
+          values: {
+            [TARGET_TYPE_BLOCK_ID]: {
+              [CALENDAR_TARGET_TYPE_ACTION_ID]: { selected_option: { value: "usergroup" } }
+            },
+            [START_BLOCK_ID]: { start_date: { selected_date: "2026-08-05" } },
+            [END_BLOCK_ID]: { end_date: { selected_date: "2026-08-10" } },
+            [USERGROUP_BLOCK_ID]: {
+              [CALENDAR_USERGROUP_SELECT_ACTION_ID]: {}
+            }
+          }
+        }
+      }
+    });
+    expect(missingSelection).toEqual({
+      ok: false,
+      error: "ユーザグループを選択してください。",
+      errorBlockId: USERGROUP_BLOCK_ID
+    });
+
+    const missingBlock = await handleAbsenceCalendarInteraction(config, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "", targetType: "usergroup" }),
+        state: {
+          values: {
+            [TARGET_TYPE_BLOCK_ID]: {
+              [CALENDAR_TARGET_TYPE_ACTION_ID]: { selected_option: { value: "usergroup" } }
+            },
+            [START_BLOCK_ID]: { start_date: { selected_date: "2026-08-05" } },
+            [END_BLOCK_ID]: { end_date: { selected_date: "2026-08-10" } }
+          }
+        }
+      }
+    });
+    expect(missingBlock.ok).toBe(false);
+    expect(missingBlock.errorBlockId).toBe(TARGET_TYPE_BLOCK_ID);
+
+    const missingChannelBlock = await handleAbsenceCalendarInteraction(config, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "", targetType: "usergroup" }),
+        state: {
+          values: {
+            [TARGET_TYPE_BLOCK_ID]: {
+              [CALENDAR_TARGET_TYPE_ACTION_ID]: { selected_option: { value: "channel" } }
+            },
+            [START_BLOCK_ID]: { start_date: { selected_date: "2026-08-05" } },
+            [END_BLOCK_ID]: { end_date: { selected_date: "2026-08-10" } }
+          }
+        }
+      }
+    });
+    expect(missingChannelBlock.ok).toBe(false);
+    expect(missingChannelBlock.errorBlockId).toBe(TARGET_TYPE_BLOCK_ID);
+  });
+
+  it("returns error string when usergroup member lookup fails and empty result when group has no members", async () => {
+    const config = createTestConfig(createMockKv());
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    listUsergroupMembersMock.mockRejectedValueOnce(new Error("slack down"));
+    const failed = await buildAbsenceCalendarDmDelivery(config, {
+      targetType: "usergroup",
+      usergroupId: "SGROUP1",
+      from: "2026-08-05",
+      to: "2026-08-10",
+      todayJst: "2026-08-05"
+    });
+    expect(failed).toBe("ユーザグループのメンバー取得に失敗しました。");
+    expect(warnSpy).toHaveBeenCalledOnce();
+    warnSpy.mockRestore();
+
+    listUsergroupMembersMock.mockResolvedValueOnce([]);
+    const empty = await buildAbsenceCalendarDmDelivery(config, {
+      targetType: "usergroup",
+      usergroupId: "SGROUP1",
+      from: "2026-08-05",
+      to: "2026-08-10",
+      todayJst: "2026-08-05"
+    });
+    expect(typeof empty).toBe("object");
+    if (typeof empty !== "string") {
+      expect(empty.totalCount).toBe(0);
+      expect(empty.parentText).toContain("<!subteam^SGROUP1>");
+    }
+  });
+
+  it("truncates long usergroup option labels to 75 chars and caps options at 100 with notice", () => {
+    const groups = Array.from({ length: 105 }, (_, i) => ({
+      id: `S${i}`,
+      handle: `team-${i}`,
+      name: "あ".repeat(80)
+    }));
+    const view = buildAbsenceCalendarModalView({
+      userId: "U1",
+      responseUrl: "",
+      todayJst: "2026-08-05",
+      targetType: "usergroup",
+      usergroups: groups
+    });
+    const blocks = view.blocks as Array<Record<string, unknown>>;
+    const selectBlock = blocks.find((b) => b.block_id === USERGROUP_BLOCK_ID) as {
+      element: { options: Array<{ text: { text: string } }> };
+    };
+    expect(selectBlock.element.options).toHaveLength(100);
+    expect(selectBlock.element.options[0]?.text.text.length).toBeLessThanOrEqual(75);
+    expect(selectBlock.element.options[0]?.text.text.endsWith("…")).toBe(true);
+    expect(
+      blocks.some(
+        (b) =>
+          b.type === "context" &&
+          Array.isArray(b.elements) &&
+          String((b.elements[0] as { text?: string })?.text ?? "").includes("上限（100件）")
+      )
+    ).toBe(true);
   });
 });

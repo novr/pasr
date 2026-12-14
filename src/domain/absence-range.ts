@@ -2,6 +2,7 @@ import { addJstDays, isValidJstDateString } from "./jst-date";
 
 export const ABSENCE_RANGE_MAX_INCLUSIVE_DAYS = 92;
 export const SLACK_CHANNEL_ID_PATTERN = /^C[A-Z0-9]+$/i;
+export const SLACK_USERGROUP_ID_PATTERN = /^S[A-Z0-9]+$/i;
 
 export type AbsenceRangeValidationError =
   | "invalid_from"
@@ -11,6 +12,7 @@ export type AbsenceRangeValidationError =
   | "range_too_long";
 
 export const isSlackChannelId = (value: string): boolean => SLACK_CHANNEL_ID_PATTERN.test(value);
+export const isSlackUsergroupId = (value: string): boolean => SLACK_USERGROUP_ID_PATTERN.test(value);
 
 export const inclusiveJstDaySpan = (from: string, to: string): number => {
   if (!isValidJstDateString(from) || !isValidJstDateString(to) || from > to) return 0;

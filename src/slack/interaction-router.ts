@@ -11,6 +11,7 @@ import { handleAbsenceListInteraction } from "./absence-list";
 import { handleAbsenceRegisterInteraction } from "./absence-register";
 import {
   ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+  CALENDAR_TARGET_TYPE_ACTION_ID,
   handleAbsenceCalendarInteraction
 } from "./absence-calendar";
 import { handleAbsenceMentionInteraction, isMentionAction } from "./absence-mention";
@@ -203,9 +204,12 @@ export const handleSlackInteraction = async (
     return { ok: true, followUp: calendarResult.followUp };
   }
   if (payload.type === "block_actions") {
-    const registerActionId = payload.actions?.[0]?.action_id ?? "";
-    if (registerActionId === "pasr_register_open") {
+    const actionId = payload.actions?.[0]?.action_id ?? "";
+    if (actionId === "pasr_register_open") {
       return registerResult;
+    }
+    if (actionId === CALENDAR_TARGET_TYPE_ACTION_ID) {
+      return calendarResult;
     }
   }
 

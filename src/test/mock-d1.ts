@@ -219,6 +219,27 @@ export const createMockD1 = (options: MockD1Options = {}): D1Database => {
       }
       return { results, run: { success: true, meta: {} } };
     }
+    if (
+      sql.includes("target_user IN (SELECT value FROM json_each(?))") &&
+      sql.startsWith("SELECT * FROM absences WHERE start_date <= ? AND end_date >= ?")
+    ) {
+      const to = String(p[0]);
+      const from = String(p[1]);
+      let userIds: string[] = [];
+      try {
+        const parsed = JSON.parse(String(p[2]));
+        if (Array.isArray(parsed)) {
+          userIds = parsed.map(String);
+        }
+      } catch {
+        userIds = [];
+      }
+      const userSet = new Set(userIds);
+      const results = [...absences.values()]
+        .filter((row) => row.start_date <= to && row.end_date >= from && userSet.has(row.target_user))
+        .sort((a, b) => a.start_date.localeCompare(b.start_date) || a.id.localeCompare(b.id));
+      return { results, run: { success: true, meta: {} } };
+    }
     if (sql.startsWith("SELECT * FROM absences WHERE start_date <= ? AND end_date >= ?")) {
       const today = String(p[0]);
       let results = [...absences.values()]
