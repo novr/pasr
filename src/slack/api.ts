@@ -18,6 +18,12 @@ export const slackApi = {
       view
     }),
 
+  updateModal: async (config: AppConfig, viewId: string, view: Record<string, unknown>) =>
+    slackApiPost<SlackViewOpenResponse>(config, "views.update", {
+      view_id: viewId,
+      view
+    }),
+
   publishHomeView: async (
     config: AppConfig,
     userId: string,

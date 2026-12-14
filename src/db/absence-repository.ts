@@ -237,6 +237,26 @@ export const listAbsencesOverlappingRangeForChannel = async (
   return (result.results ?? []).map(rowToAbsenceRecord);
 };
 
+export const listAbsencesOverlappingRangeForUsers = async (
+  config: AppConfig,
+  fromJst: string,
+  toJst: string,
+  userIds: string[]
+): Promise<AbsenceRecord[]> => {
+  const uniqueUserIds = [...new Set(userIds.map((id) => id.trim()).filter((id) => id.length > 0))];
+  if (uniqueUserIds.length === 0) return [];
+  const result = await getDb(config)
+    .prepare(
+      `SELECT * FROM absences
+       WHERE start_date <= ? AND end_date >= ?
+         AND target_user IN (SELECT value FROM json_each(?))
+       ORDER BY start_date ASC, id ASC`
+    )
+    .bind(toJst, fromJst, JSON.stringify(uniqueUserIds))
+    .all<AbsenceRow>();
+  return (result.results ?? []).map(rowToAbsenceRecord);
+};
+
 export const listAbsenceIdsEndedBefore = async (
   config: AppConfig,
   todayJst: string
