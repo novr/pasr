@@ -12,7 +12,6 @@ import { handleAbsenceRegisterInteraction } from "./absence-register";
 import {
   ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
   CALENDAR_TARGET_TYPE_ACTION_ID,
-  CALENDAR_USERGROUP_QUERY_ACTION_ID,
   handleAbsenceCalendarInteraction
 } from "./absence-calendar";
 import { handleAbsenceMentionInteraction, isMentionAction } from "./absence-mention";
@@ -33,6 +32,8 @@ export type SlackInteractionPayload = {
   channel?: { id?: string };
   response_url?: string;
   container?: { type?: string; channel_id?: string };
+  action_id?: string;
+  value?: string;
   view?: {
     type?: string;
     callback_id?: string;
@@ -49,6 +50,7 @@ export type SlackInteractionResult = {
   error?: string;
   errorBlockId?: string;
   followUp?: () => Promise<void>;
+  options?: Array<{ text: { type: "plain_text"; text: string }; value: string }>;
 };
 
 const handleMemberMasterSettingsSubmission = async (
@@ -143,6 +145,9 @@ export const handleSlackInteraction = async (
   config: AppConfig,
   payload: SlackInteractionPayload
 ): Promise<SlackInteractionResult> => {
+  if (payload.type === "block_suggestion") {
+    return handleAbsenceCalendarInteraction(config, payload);
+  }
   if (payload.type === "block_actions") {
     const actionId = payload.actions?.[0]?.action_id ?? "";
     const userId = payload.user?.id ?? "";
@@ -209,10 +214,7 @@ export const handleSlackInteraction = async (
     if (actionId === "pasr_register_open") {
       return registerResult;
     }
-    if (
-      actionId === CALENDAR_TARGET_TYPE_ACTION_ID ||
-      actionId === CALENDAR_USERGROUP_QUERY_ACTION_ID
-    ) {
+    if (actionId === CALENDAR_TARGET_TYPE_ACTION_ID) {
       return calendarResult;
     }
   }

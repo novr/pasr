@@ -57,7 +57,8 @@
     },
     "interactivity": {
       "is_enabled": true,
-      "request_url": "REPLACE_WITH_WORKER_URL/slack/interactions"
+      "request_url": "REPLACE_WITH_WORKER_URL/slack/interactions",
+      "message_menu_options_url": "REPLACE_WITH_WORKER_URL/slack/interactions"
     },
     "org_deploy_enabled": false,
     "socket_mode_enabled": false,
