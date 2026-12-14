@@ -61,9 +61,34 @@ export type ListActiveUsergroupsResult =
   | { ok: true; usergroups: SlackUsergroupOption[] }
   | { ok: false };
 
+const USERGROUP_LIST_CACHE_KEY = "pasr:usergroups:active";
+const USERGROUP_LIST_CACHE_TTL_SEC = 60;
+
+const readCachedUsergroups = async (config: AppConfig): Promise<SlackUsergroupOption[] | undefined> => {
+  try {
+    const raw = await config.stateKv.get(USERGROUP_LIST_CACHE_KEY);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return undefined;
+    const groups = parsed.filter(
+      (group): group is SlackUsergroupOption =>
+        !!group &&
+        typeof group === "object" &&
+        typeof (group as SlackUsergroupOption).id === "string" &&
+        typeof (group as SlackUsergroupOption).handle === "string" &&
+        typeof (group as SlackUsergroupOption).name === "string"
+    );
+    return groups.length === parsed.length ? groups : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export const listActiveUsergroups = async (
   config: AppConfig
 ): Promise<ListActiveUsergroupsResult> => {
+  const cached = await readCachedUsergroups(config);
+  if (cached) return { ok: true, usergroups: cached };
   try {
     const response = await slackApiFormPost<UsergroupsListResponse>(config, "usergroups.list", {
       include_disabled: false
@@ -87,6 +112,19 @@ export const listActiveUsergroups = async (
         };
       })
       .sort((a, b) => a.handle.localeCompare(b.handle) || a.id.localeCompare(b.id));
+    try {
+      await config.stateKv.put(USERGROUP_LIST_CACHE_KEY, JSON.stringify(usergroups), {
+        expirationTtl: USERGROUP_LIST_CACHE_TTL_SEC
+      });
+    } catch (cacheError) {
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "pasr_usergroup_list_cache_failed",
+          message: cacheError instanceof Error ? cacheError.message : String(cacheError)
+        })
+      );
+    }
     return { ok: true, usergroups };
   } catch (error) {
     const payload: Record<string, unknown> = {

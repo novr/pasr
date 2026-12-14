@@ -331,6 +331,9 @@ export default {
         return json({ ok: false, error: "Bad Request" }, 400);
       }
       const handled = await handleSlackInteraction(config, payload as Parameters<typeof handleSlackInteraction>[1]);
+      if (payload && typeof payload === "object" && (payload as { type?: string }).type === "block_suggestion") {
+        return json({ options: handled.options ?? [] });
+      }
       if (!handled.ok) {
         return json({
           response_action: "errors",

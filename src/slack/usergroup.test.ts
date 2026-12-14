@@ -144,6 +144,18 @@ describe("listActiveUsergroups", () => {
     expect(logged.slack_error).toBe("missing_scope");
     warnSpy.mockRestore();
   });
+
+  it("reuses the cached list for the next call", async () => {
+    const config = createTestConfig(createMockKv());
+    slackApiFormPostMock.mockResolvedValue({
+      usergroups: [{ id: "S1", handle: "alpha", name: "Alpha" }]
+    });
+
+    await listActiveUsergroups(config);
+    await listActiveUsergroups(config);
+
+    expect(slackApiFormPostMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("listUsergroupMembers", () => {

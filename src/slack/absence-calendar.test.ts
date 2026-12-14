@@ -68,7 +68,6 @@ import {
   CALENDAR_DM_MAX_THREAD_MESSAGES,
   CALENDAR_DM_TEXT_MAX,
   CALENDAR_TARGET_TYPE_ACTION_ID,
-  CALENDAR_USERGROUP_QUERY_ACTION_ID,
   CALENDAR_USERGROUP_SELECT_ACTION_ID,
   CHANNEL_BLOCK_ID,
   deliverAbsenceCalendarToDm,
@@ -77,8 +76,7 @@ import {
   handleAbsenceCalendarInteraction,
   START_BLOCK_ID,
   TARGET_TYPE_BLOCK_ID,
-  USERGROUP_BLOCK_ID,
-  USERGROUP_QUERY_BLOCK_ID
+  USERGROUP_BLOCK_ID
 } from "./absence-calendar";
 
 describe("buildAbsenceCalendarDmDelivery", () => {
@@ -655,115 +653,112 @@ describe("handleAbsenceCalendarInteraction", () => {
     }
   });
 
-  it("truncates long usergroup option labels to 75 chars and caps options at 100 with notice", () => {
-    const groups = Array.from({ length: 105 }, (_, i) => ({
-      id: `S${i}`,
-      handle: `team-${i}`,
-      name: "あ".repeat(80)
-    }));
+  it("uses one external_select for usergroups", () => {
     const view = buildAbsenceCalendarModalView({
       userId: "U1",
       responseUrl: "",
       todayJst: "2026-08-05",
       targetType: "usergroup",
-      usergroups: groups
+      usergroups: [{ id: "S1", handle: "dev", name: "Dev" }]
     });
-    const blocks = view.blocks as Array<Record<string, unknown>>;
-    const selectBlock = blocks.find((b) => b.block_id === USERGROUP_BLOCK_ID) as {
-      element: { options: Array<{ text: { text: string } }> };
-    };
-    expect(selectBlock.element.options).toHaveLength(100);
-    expect(selectBlock.element.options[0]?.text.text.length).toBeLessThanOrEqual(75);
-    expect(selectBlock.element.options[0]?.text.text.endsWith("…")).toBe(true);
-    expect(
-      blocks.some(
-        (b) =>
-          b.type === "context" &&
-          Array.isArray(b.elements) &&
-          String((b.elements[0] as { text?: string })?.text ?? "").includes("該当 105 件のうち先頭 100 件")
-      )
-    ).toBe(true);
+    const blocks = view.blocks as Array<{
+      block_id?: string;
+      element?: { type?: string; min_query_length?: number };
+    }>;
+    const selectBlock = blocks.find((b) => b.block_id === USERGROUP_BLOCK_ID);
+    expect(selectBlock?.element?.type).toBe("external_select");
+    expect(selectBlock?.element?.min_query_length).toBe(0);
   });
 
-  it("filters usergroups beyond 100 via search query action and matches handle/name case-insensitively", async () => {
+  it("filters usergroups beyond 100 from the select field and truncates option labels", async () => {
     const groups = Array.from({ length: 120 }, (_, i) => ({
       id: `S${i}`,
       handle: i === 115 ? "mobile-ios" : `team-${i}`,
-      name: i === 115 ? "Mobile iOS Engineers" : `Team ${i}`
+      name: i === 115 ? "Mobile iOS Engineers" : "あ".repeat(80)
     }));
 
     expect(filterUsergroupsByQuery(groups, "@MOBILE")).toEqual([
       { id: "S115", handle: "mobile-ios", name: "Mobile iOS Engineers" }
     ]);
-    expect(filterUsergroupsByQuery(groups, "engineers")).toEqual([
-      { id: "S115", handle: "mobile-ios", name: "Mobile iOS Engineers" }
-    ]);
 
-    updateModalMock.mockClear();
     listActiveUsergroupsMock.mockResolvedValueOnce({ ok: true, usergroups: groups });
     const config = createTestConfig(createMockKv());
-
     const result = await handleAbsenceCalendarInteraction(config, {
-      type: "block_actions",
+      type: "block_suggestion",
+      action_id: CALENDAR_USERGROUP_SELECT_ACTION_ID,
+      value: "mobile",
       user: { id: "U1" },
-      actions: [
-        {
-          action_id: CALENDAR_USERGROUP_QUERY_ACTION_ID,
-          value: "mobile"
-        }
-      ],
       view: {
-        id: "V1",
         callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
-        private_metadata: JSON.stringify({
-          userId: "U1",
-          responseUrl: "https://hooks.slack.com/commands/1/2/3",
-          targetType: "usergroup"
-        }),
-        state: {
-          values: {
-            [USERGROUP_QUERY_BLOCK_ID]: {
-              [CALENDAR_USERGROUP_QUERY_ACTION_ID]: { value: "mobile" }
-            }
-          }
-        }
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "" })
       }
     });
+    expect(result.options?.map((option) => option.value)).toEqual(["S115"]);
 
-    await result.followUp?.();
-    const updatedView = updateModalMock.mock.calls[0]?.[2] as {
-      blocks: Array<{
-        block_id?: string;
-        element?: { options?: Array<{ value: string }> };
-      }>;
-    };
-    const selectBlock = updatedView.blocks.find((b) => b.block_id === USERGROUP_BLOCK_ID);
-    expect(selectBlock?.element?.options?.map((o) => o.value)).toEqual(["S115"]);
+    listActiveUsergroupsMock.mockResolvedValueOnce({ ok: true, usergroups: groups });
+    const capped = await handleAbsenceCalendarInteraction(config, {
+      type: "block_suggestion",
+      action_id: CALENDAR_USERGROUP_SELECT_ACTION_ID,
+      value: "",
+      user: { id: "U1" },
+      view: {
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "" })
+      }
+    });
+    expect(capped.options).toHaveLength(100);
+    expect(capped.options?.[0]?.text.text.length).toBeLessThanOrEqual(75);
   });
 
-  it("shows truncated plain_text no-match message when usergroup search yields zero results", () => {
-    const longQuery = "*".repeat(150);
-    const view = buildAbsenceCalendarModalView({
-      userId: "U1",
-      responseUrl: "",
-      todayJst: "2026-08-05",
-      targetType: "usergroup",
-      usergroups: [{ id: "S1", handle: "dev", name: "Dev" }],
-      usergroupQuery: longQuery
+  it("returns empty options for unauthorized, mismatched, or failed block_suggestion", async () => {
+    const config = createTestConfig(createMockKv());
+
+    const wrongUser = await handleAbsenceCalendarInteraction(config, {
+      type: "block_suggestion",
+      action_id: CALENDAR_USERGROUP_SELECT_ACTION_ID,
+      value: "dev",
+      user: { id: "U_OTHER" },
+      view: {
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "" })
+      }
     });
-    const blocks = view.blocks as Array<{
-      type?: string;
-      block_id?: string;
-      text?: { type?: string; text?: string };
-      element?: { max_length?: number; initial_value?: string };
-    }>;
-    const queryBlock = blocks.find((b) => b.block_id === USERGROUP_QUERY_BLOCK_ID);
-    expect(queryBlock?.element?.max_length).toBe(100);
-    expect(queryBlock?.element?.initial_value?.length).toBe(100);
-    expect(blocks.some((b) => b.block_id === USERGROUP_BLOCK_ID)).toBe(false);
-    const noMatchSection = blocks.find((b) => b.type === "section");
-    expect(noMatchSection?.text?.type).toBe("plain_text");
-    expect(noMatchSection?.text?.text).toContain("…");
-    expect(noMatchSection?.text?.text?.length).toBeLessThan(150);
+    expect(wrongUser.options).toEqual([]);
+
+    const missingMetadata = await handleAbsenceCalendarInteraction(config, {
+      type: "block_suggestion",
+      action_id: CALENDAR_USERGROUP_SELECT_ACTION_ID,
+      value: "dev",
+      user: { id: "U1" },
+      view: {
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID
+      }
+    });
+    expect(missingMetadata.options).toEqual([]);
+
+    const wrongCallback = await handleAbsenceCalendarInteraction(config, {
+      type: "block_suggestion",
+      action_id: CALENDAR_USERGROUP_SELECT_ACTION_ID,
+      value: "dev",
+      user: { id: "U1" },
+      view: {
+        callback_id: "other_modal",
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "" })
+      }
+    });
+    expect(wrongCallback.options).toEqual([]);
+
+    listActiveUsergroupsMock.mockResolvedValueOnce({ ok: false });
+    const failedFetch = await handleAbsenceCalendarInteraction(config, {
+      type: "block_suggestion",
+      action_id: CALENDAR_USERGROUP_SELECT_ACTION_ID,
+      value: "dev",
+      user: { id: "U1" },
+      view: {
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "" })
+      }
+    });
+    expect(failedFetch.options).toEqual([]);
   });
 });
