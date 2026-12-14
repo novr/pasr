@@ -36,6 +36,7 @@ const CALENDAR_DM_TRUNCATION_NOTICE = "… 以降は表示を省略しました"
 const CALENDAR_DM_PART_LABEL_FIT_PREFIX = "_999/999_\n";
 const SLACK_STATIC_SELECT_MAX_OPTIONS = 100;
 const SLACK_OPTION_TEXT_MAX = 75;
+const USERGROUP_QUERY_MAX_LENGTH = 100;
 
 export const TARGET_TYPE_BLOCK_ID = "target_type_block";
 export const START_BLOCK_ID = "start_block";
@@ -76,6 +77,7 @@ type SlackInteractionPayload = {
   }>;
   view?: {
     id?: string;
+    hash?: string;
     callback_id?: string;
     private_metadata?: string;
     state?: {
@@ -447,13 +449,14 @@ export const buildAbsenceCalendarModalView = (params: {
       const queryElement: Record<string, unknown> = {
         type: "plain_text_input",
         action_id: CALENDAR_USERGROUP_QUERY_ACTION_ID,
+        max_length: USERGROUP_QUERY_MAX_LENGTH,
         placeholder: { type: "plain_text", text: "handle またはグループ名で検索（Enter）" },
         dispatch_action_config: {
           trigger_actions_on: ["on_enter_pressed"]
         }
       };
       if (usergroupQuery) {
-        queryElement.initial_value = usergroupQuery;
+        queryElement.initial_value = usergroupQuery.slice(0, USERGROUP_QUERY_MAX_LENGTH);
       }
       targetBlocks.push({
         type: "input",
@@ -493,11 +496,15 @@ export const buildAbsenceCalendarModalView = (params: {
           });
         }
       } else {
+        const displayQuery =
+          usergroupQuery.length > USERGROUP_QUERY_MAX_LENGTH
+            ? `${usergroupQuery.slice(0, USERGROUP_QUERY_MAX_LENGTH - 1)}…`
+            : usergroupQuery;
         targetBlocks.push({
           type: "section",
           text: {
-            type: "mrkdwn",
-            text: `「${usergroupQuery}」に一致するユーザグループが見つかりませんでした。`
+            type: "plain_text",
+            text: `「${displayQuery}」に一致するユーザグループが見つかりませんでした。`
           }
         });
       }
@@ -609,6 +616,7 @@ const handleAbsenceCalendarModalAction = (
 ): AbsenceCalendarInteractionResult => {
   const metadata = parseAbsenceCalendarMetadata(payload.view?.private_metadata ?? "");
   const viewId = payload.view?.id ?? "";
+  const viewHash = payload.view?.hash;
   if (!metadata || !viewId) {
     return { ok: true };
   }
@@ -652,7 +660,8 @@ const handleAbsenceCalendarModalAction = (
             usergroupsFetchFailed: usergroupList ? !usergroupList.ok : false,
             initialFrom: currentFrom || todayJst,
             initialTo: currentTo || todayJst
-          })
+          }),
+          viewHash
         );
       } catch (error) {
         console.warn(

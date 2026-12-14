@@ -6,7 +6,7 @@ const { openDirectMessageMock, postChannelMessageMock, updateModalMock } = vi.ho
   openDirectMessageMock: vi.fn(async () => "D_DM"),
   postChannelMessageMock: vi.fn(async () => ({ ts: "123.456" })),
   updateModalMock: vi.fn(
-    async (_config: unknown, _viewId: string, _view: Record<string, unknown>) => ({
+    async (_config: unknown, _viewId: string, _view: Record<string, unknown>, _hash?: string) => ({
       view: { id: "V1" }
     })
   )
@@ -406,6 +406,7 @@ describe("handleAbsenceCalendarInteraction", () => {
       ],
       view: {
         id: "V1",
+        hash: "12345.abcde",
         callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
         private_metadata: JSON.stringify({
           userId: "U1",
@@ -426,6 +427,7 @@ describe("handleAbsenceCalendarInteraction", () => {
     await result.followUp?.();
     expect(listActiveUsergroupsMock).toHaveBeenCalledWith(config);
     expect(updateModalMock).toHaveBeenCalledTimes(1);
+    expect(updateModalMock.mock.calls[0]?.[3]).toBe("12345.abcde");
     const updatedView = updateModalMock.mock.calls[0]?.[2] as { blocks: Array<{ block_id?: string }> };
     expect(updatedView.blocks.some((b) => b.block_id === USERGROUP_BLOCK_ID)).toBe(true);
   });
@@ -739,18 +741,29 @@ describe("handleAbsenceCalendarInteraction", () => {
     expect(selectBlock?.element?.options?.map((o) => o.value)).toEqual(["S115"]);
   });
 
-  it("shows no-match message when usergroup search yields zero results", () => {
+  it("shows truncated plain_text no-match message when usergroup search yields zero results", () => {
+    const longQuery = "*".repeat(150);
     const view = buildAbsenceCalendarModalView({
       userId: "U1",
       responseUrl: "",
       todayJst: "2026-08-05",
       targetType: "usergroup",
       usergroups: [{ id: "S1", handle: "dev", name: "Dev" }],
-      usergroupQuery: "nonexistent"
+      usergroupQuery: longQuery
     });
-    const blocks = view.blocks as Array<{ type?: string; block_id?: string; text?: { text?: string } }>;
-    expect(blocks.some((b) => b.block_id === USERGROUP_QUERY_BLOCK_ID)).toBe(true);
+    const blocks = view.blocks as Array<{
+      type?: string;
+      block_id?: string;
+      text?: { type?: string; text?: string };
+      element?: { max_length?: number; initial_value?: string };
+    }>;
+    const queryBlock = blocks.find((b) => b.block_id === USERGROUP_QUERY_BLOCK_ID);
+    expect(queryBlock?.element?.max_length).toBe(100);
+    expect(queryBlock?.element?.initial_value?.length).toBe(100);
     expect(blocks.some((b) => b.block_id === USERGROUP_BLOCK_ID)).toBe(false);
-    expect(blocks.some((b) => b.text?.text?.includes("「nonexistent」に一致するユーザグループ"))).toBe(true);
+    const noMatchSection = blocks.find((b) => b.type === "section");
+    expect(noMatchSection?.text?.type).toBe("plain_text");
+    expect(noMatchSection?.text?.text).toContain("…");
+    expect(noMatchSection?.text?.text?.length).toBeLessThan(150);
   });
 });
