@@ -669,10 +669,13 @@ const handleAbsenceCalendarSubmission = async (
   } else {
     const channelId = parseSelectedChannel(values[CHANNEL_BLOCK_ID]?.notify_channel_select);
     if (!isSlackChannelId(channelId)) {
+      const hasChannelSelect = Boolean(values[CHANNEL_BLOCK_ID]);
       return {
         ok: false,
-        error: "通知チャンネルを選択してください。",
-        errorBlockId: CHANNEL_BLOCK_ID
+        error: hasChannelSelect
+          ? "通知チャンネルを選択してください。"
+          : "通知チャンネルを選択できません。表示が切り替わるまで待つか、ユーザグループを選択してください。",
+        errorBlockId: hasChannelSelect ? CHANNEL_BLOCK_ID : TARGET_TYPE_BLOCK_ID
       };
     }
     deliveryParams = {

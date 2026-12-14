@@ -597,6 +597,26 @@ describe("handleAbsenceCalendarInteraction", () => {
     });
     expect(missingBlock.ok).toBe(false);
     expect(missingBlock.errorBlockId).toBe(TARGET_TYPE_BLOCK_ID);
+
+    const missingChannelBlock = await handleAbsenceCalendarInteraction(config, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "", targetType: "usergroup" }),
+        state: {
+          values: {
+            [TARGET_TYPE_BLOCK_ID]: {
+              [CALENDAR_TARGET_TYPE_ACTION_ID]: { selected_option: { value: "channel" } }
+            },
+            [START_BLOCK_ID]: { start_date: { selected_date: "2026-08-05" } },
+            [END_BLOCK_ID]: { end_date: { selected_date: "2026-08-10" } }
+          }
+        }
+      }
+    });
+    expect(missingChannelBlock.ok).toBe(false);
+    expect(missingChannelBlock.errorBlockId).toBe(TARGET_TYPE_BLOCK_ID);
   });
 
   it("returns error string when usergroup member lookup fails and empty result when group has no members", async () => {
