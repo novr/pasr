@@ -1,5 +1,5 @@
 import type { AppConfig } from "../config";
-import { SlackApiError, slackApiPost } from "./client";
+import { SlackApiError, slackApiFormPost, slackApiPost } from "./client";
 
 type UsergroupUsersListResponse = {
   users?: string[];
@@ -51,7 +51,7 @@ const warnUsergroupAddFailed = (
 };
 
 export const listUsergroupMembers = async (config: AppConfig, groupId: string): Promise<string[]> => {
-  const response = await slackApiPost<UsergroupUsersListResponse>(config, "usergroups.users.list", {
+  const response = await slackApiFormPost<UsergroupUsersListResponse>(config, "usergroups.users.list", {
     usergroup: groupId
   });
   return response.users ?? [];
@@ -65,7 +65,7 @@ export const listActiveUsergroups = async (
   config: AppConfig
 ): Promise<ListActiveUsergroupsResult> => {
   try {
-    const response = await slackApiPost<UsergroupsListResponse>(config, "usergroups.list", {
+    const response = await slackApiFormPost<UsergroupsListResponse>(config, "usergroups.list", {
       include_disabled: false
     });
     const groups = response.usergroups ?? [];

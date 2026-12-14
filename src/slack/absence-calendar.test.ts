@@ -6,7 +6,7 @@ const { openDirectMessageMock, postChannelMessageMock, updateModalMock } = vi.ho
   openDirectMessageMock: vi.fn(async () => "D_DM"),
   postChannelMessageMock: vi.fn(async () => ({ ts: "123.456" })),
   updateModalMock: vi.fn(
-    async (_config: unknown, _viewId: string, _view: Record<string, unknown>) => ({
+    async (_config: unknown, _viewId: string, _view: Record<string, unknown>, _hash?: string) => ({
       view: { id: "V1" }
     })
   )
@@ -68,14 +68,17 @@ import {
   CALENDAR_DM_MAX_THREAD_MESSAGES,
   CALENDAR_DM_TEXT_MAX,
   CALENDAR_TARGET_TYPE_ACTION_ID,
+  CALENDAR_USERGROUP_QUERY_ACTION_ID,
   CALENDAR_USERGROUP_SELECT_ACTION_ID,
   CHANNEL_BLOCK_ID,
   deliverAbsenceCalendarToDm,
   END_BLOCK_ID,
+  filterUsergroupsByQuery,
   handleAbsenceCalendarInteraction,
   START_BLOCK_ID,
   TARGET_TYPE_BLOCK_ID,
-  USERGROUP_BLOCK_ID
+  USERGROUP_BLOCK_ID,
+  USERGROUP_QUERY_BLOCK_ID
 } from "./absence-calendar";
 
 describe("buildAbsenceCalendarDmDelivery", () => {
@@ -403,6 +406,7 @@ describe("handleAbsenceCalendarInteraction", () => {
       ],
       view: {
         id: "V1",
+        hash: "12345.abcde",
         callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
         private_metadata: JSON.stringify({
           userId: "U1",
@@ -423,6 +427,7 @@ describe("handleAbsenceCalendarInteraction", () => {
     await result.followUp?.();
     expect(listActiveUsergroupsMock).toHaveBeenCalledWith(config);
     expect(updateModalMock).toHaveBeenCalledTimes(1);
+    expect(updateModalMock.mock.calls[0]?.[3]).toBe("12345.abcde");
     const updatedView = updateModalMock.mock.calls[0]?.[2] as { blocks: Array<{ block_id?: string }> };
     expect(updatedView.blocks.some((b) => b.block_id === USERGROUP_BLOCK_ID)).toBe(true);
   });
@@ -675,8 +680,90 @@ describe("handleAbsenceCalendarInteraction", () => {
         (b) =>
           b.type === "context" &&
           Array.isArray(b.elements) &&
-          String((b.elements[0] as { text?: string })?.text ?? "").includes("上限（100件）")
+          String((b.elements[0] as { text?: string })?.text ?? "").includes("該当 105 件のうち先頭 100 件")
       )
     ).toBe(true);
+  });
+
+  it("filters usergroups beyond 100 via search query action and matches handle/name case-insensitively", async () => {
+    const groups = Array.from({ length: 120 }, (_, i) => ({
+      id: `S${i}`,
+      handle: i === 115 ? "mobile-ios" : `team-${i}`,
+      name: i === 115 ? "Mobile iOS Engineers" : `Team ${i}`
+    }));
+
+    expect(filterUsergroupsByQuery(groups, "@MOBILE")).toEqual([
+      { id: "S115", handle: "mobile-ios", name: "Mobile iOS Engineers" }
+    ]);
+    expect(filterUsergroupsByQuery(groups, "engineers")).toEqual([
+      { id: "S115", handle: "mobile-ios", name: "Mobile iOS Engineers" }
+    ]);
+
+    updateModalMock.mockClear();
+    listActiveUsergroupsMock.mockResolvedValueOnce({ ok: true, usergroups: groups });
+    const config = createTestConfig(createMockKv());
+
+    const result = await handleAbsenceCalendarInteraction(config, {
+      type: "block_actions",
+      user: { id: "U1" },
+      actions: [
+        {
+          action_id: CALENDAR_USERGROUP_QUERY_ACTION_ID,
+          value: "mobile"
+        }
+      ],
+      view: {
+        id: "V1",
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({
+          userId: "U1",
+          responseUrl: "https://hooks.slack.com/commands/1/2/3",
+          targetType: "usergroup"
+        }),
+        state: {
+          values: {
+            [USERGROUP_QUERY_BLOCK_ID]: {
+              [CALENDAR_USERGROUP_QUERY_ACTION_ID]: { value: "mobile" }
+            }
+          }
+        }
+      }
+    });
+
+    await result.followUp?.();
+    const updatedView = updateModalMock.mock.calls[0]?.[2] as {
+      blocks: Array<{
+        block_id?: string;
+        element?: { options?: Array<{ value: string }> };
+      }>;
+    };
+    const selectBlock = updatedView.blocks.find((b) => b.block_id === USERGROUP_BLOCK_ID);
+    expect(selectBlock?.element?.options?.map((o) => o.value)).toEqual(["S115"]);
+  });
+
+  it("shows truncated plain_text no-match message when usergroup search yields zero results", () => {
+    const longQuery = "*".repeat(150);
+    const view = buildAbsenceCalendarModalView({
+      userId: "U1",
+      responseUrl: "",
+      todayJst: "2026-08-05",
+      targetType: "usergroup",
+      usergroups: [{ id: "S1", handle: "dev", name: "Dev" }],
+      usergroupQuery: longQuery
+    });
+    const blocks = view.blocks as Array<{
+      type?: string;
+      block_id?: string;
+      text?: { type?: string; text?: string };
+      element?: { max_length?: number; initial_value?: string };
+    }>;
+    const queryBlock = blocks.find((b) => b.block_id === USERGROUP_QUERY_BLOCK_ID);
+    expect(queryBlock?.element?.max_length).toBe(100);
+    expect(queryBlock?.element?.initial_value?.length).toBe(100);
+    expect(blocks.some((b) => b.block_id === USERGROUP_BLOCK_ID)).toBe(false);
+    const noMatchSection = blocks.find((b) => b.type === "section");
+    expect(noMatchSection?.text?.type).toBe("plain_text");
+    expect(noMatchSection?.text?.text).toContain("…");
+    expect(noMatchSection?.text?.text?.length).toBeLessThan(150);
   });
 });

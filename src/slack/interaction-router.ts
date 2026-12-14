@@ -12,6 +12,7 @@ import { handleAbsenceRegisterInteraction } from "./absence-register";
 import {
   ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
   CALENDAR_TARGET_TYPE_ACTION_ID,
+  CALENDAR_USERGROUP_QUERY_ACTION_ID,
   handleAbsenceCalendarInteraction
 } from "./absence-calendar";
 import { handleAbsenceMentionInteraction, isMentionAction } from "./absence-mention";
@@ -208,7 +209,10 @@ export const handleSlackInteraction = async (
     if (actionId === "pasr_register_open") {
       return registerResult;
     }
-    if (actionId === CALENDAR_TARGET_TYPE_ACTION_ID) {
+    if (
+      actionId === CALENDAR_TARGET_TYPE_ACTION_ID ||
+      actionId === CALENDAR_USERGROUP_QUERY_ACTION_ID
+    ) {
       return calendarResult;
     }
   }

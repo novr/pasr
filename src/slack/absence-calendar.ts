@@ -27,6 +27,7 @@ import {
 
 export const ABSENCE_CALENDAR_MODAL_CALLBACK_ID = "pasr_absence_calendar";
 export const CALENDAR_TARGET_TYPE_ACTION_ID = "calendar_target_type";
+export const CALENDAR_USERGROUP_QUERY_ACTION_ID = "calendar_usergroup_query";
 export const CALENDAR_USERGROUP_SELECT_ACTION_ID = "calendar_usergroup_select";
 
 export const CALENDAR_DM_TEXT_MAX = 12_000;
@@ -35,11 +36,13 @@ const CALENDAR_DM_TRUNCATION_NOTICE = "… 以降は表示を省略しました"
 const CALENDAR_DM_PART_LABEL_FIT_PREFIX = "_999/999_\n";
 const SLACK_STATIC_SELECT_MAX_OPTIONS = 100;
 const SLACK_OPTION_TEXT_MAX = 75;
+const USERGROUP_QUERY_MAX_LENGTH = 100;
 
 export const TARGET_TYPE_BLOCK_ID = "target_type_block";
 export const START_BLOCK_ID = "start_block";
 export const END_BLOCK_ID = "end_block";
 export const CHANNEL_BLOCK_ID = "channel_block";
+export const USERGROUP_QUERY_BLOCK_ID = "usergroup_query_block";
 export const USERGROUP_BLOCK_ID = "usergroup_block";
 
 export type CalendarTargetType = "channel" | "usergroup";
@@ -69,10 +72,12 @@ type SlackInteractionPayload = {
   user?: { id?: string };
   actions?: Array<{
     action_id?: string;
+    value?: string;
     selected_option?: { value?: string };
   }>;
   view?: {
     id?: string;
+    hash?: string;
     callback_id?: string;
     private_metadata?: string;
     state?: {
@@ -365,6 +370,24 @@ export const deliverAbsenceCalendarToDm = async (
   return { parentOk, threadSent, threadFailed, truncated, emptyResult };
 };
 
+const parseTextInputValue = (value: unknown): string => {
+  const record = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+  return typeof record?.value === "string" ? record.value : "";
+};
+
+export const filterUsergroupsByQuery = (
+  groups: SlackUsergroupOption[],
+  query: string
+): SlackUsergroupOption[] => {
+  const normalized = query.trim().replace(/^@+/, "").toLowerCase();
+  if (!normalized) return groups;
+  return groups.filter(
+    (group) =>
+      group.handle.toLowerCase().includes(normalized) ||
+      group.name.toLowerCase().includes(normalized)
+  );
+};
+
 const formatUsergroupOptionText = (group: SlackUsergroupOption): string => {
   const raw =
     group.name && group.name !== group.handle ? `@${group.handle} (${group.name})` : `@${group.handle}`;
@@ -379,6 +402,7 @@ export const buildAbsenceCalendarModalView = (params: {
   initialChannelId?: string;
   targetType?: CalendarTargetType;
   usergroups?: SlackUsergroupOption[];
+  usergroupQuery?: string;
   usergroupsFetchFailed?: boolean;
   initialFrom?: string;
   initialTo?: string;
@@ -386,6 +410,7 @@ export const buildAbsenceCalendarModalView = (params: {
   const targetType: CalendarTargetType = params.targetType ?? "channel";
   const initialFrom = params.initialFrom || params.todayJst;
   const initialTo = params.initialTo || params.todayJst;
+  const usergroupQuery = (params.usergroupQuery ?? "").trim();
 
   const channelTargetOption = {
     text: { type: "plain_text", text: "通知チャンネル" },
@@ -404,7 +429,6 @@ export const buildAbsenceCalendarModalView = (params: {
   const targetBlocks: Array<Record<string, unknown>> = [];
   if (targetType === "usergroup") {
     const allGroups = params.usergroups ?? [];
-    const groups = allGroups.slice(0, SLACK_STATIC_SELECT_MAX_OPTIONS);
     if (params.usergroupsFetchFailed) {
       targetBlocks.push({
         type: "section",
@@ -413,33 +437,7 @@ export const buildAbsenceCalendarModalView = (params: {
           text: "ユーザグループ一覧の取得に失敗しました。しばらくしてから再度お試しください。"
         }
       });
-    } else if (groups.length > 0) {
-      targetBlocks.push({
-        type: "input",
-        block_id: USERGROUP_BLOCK_ID,
-        label: { type: "plain_text", text: "ユーザグループ" },
-        element: {
-          type: "static_select",
-          action_id: CALENDAR_USERGROUP_SELECT_ACTION_ID,
-          placeholder: { type: "plain_text", text: "ユーザグループを選択" },
-          options: groups.map((group) => ({
-            text: { type: "plain_text", text: formatUsergroupOptionText(group) },
-            value: group.id
-          }))
-        }
-      });
-      if (allGroups.length > SLACK_STATIC_SELECT_MAX_OPTIONS) {
-        targetBlocks.push({
-          type: "context",
-          elements: [
-            {
-              type: "mrkdwn",
-              text: `ユーザグループ数が上限（${SLACK_STATIC_SELECT_MAX_OPTIONS}件）を超えているため、先頭 ${SLACK_STATIC_SELECT_MAX_OPTIONS} 件のみ表示しています。`
-            }
-          ]
-        });
-      }
-    } else {
+    } else if (allGroups.length === 0) {
       targetBlocks.push({
         type: "section",
         text: {
@@ -447,6 +445,69 @@ export const buildAbsenceCalendarModalView = (params: {
           text: "利用可能なユーザグループが見つかりませんでした。"
         }
       });
+    } else {
+      const queryElement: Record<string, unknown> = {
+        type: "plain_text_input",
+        action_id: CALENDAR_USERGROUP_QUERY_ACTION_ID,
+        max_length: USERGROUP_QUERY_MAX_LENGTH,
+        placeholder: { type: "plain_text", text: "handle またはグループ名で検索（Enter）" },
+        dispatch_action_config: {
+          trigger_actions_on: ["on_enter_pressed"]
+        }
+      };
+      if (usergroupQuery) {
+        queryElement.initial_value = usergroupQuery.slice(0, USERGROUP_QUERY_MAX_LENGTH);
+      }
+      targetBlocks.push({
+        type: "input",
+        block_id: USERGROUP_QUERY_BLOCK_ID,
+        optional: true,
+        dispatch_action: true,
+        label: { type: "plain_text", text: "ユーザグループ検索" },
+        element: queryElement
+      });
+
+      const filteredGroups = filterUsergroupsByQuery(allGroups, usergroupQuery);
+      const groups = filteredGroups.slice(0, SLACK_STATIC_SELECT_MAX_OPTIONS);
+      if (groups.length > 0) {
+        targetBlocks.push({
+          type: "input",
+          block_id: USERGROUP_BLOCK_ID,
+          label: { type: "plain_text", text: "ユーザグループ" },
+          element: {
+            type: "static_select",
+            action_id: CALENDAR_USERGROUP_SELECT_ACTION_ID,
+            placeholder: { type: "plain_text", text: "ユーザグループを選択" },
+            options: groups.map((group) => ({
+              text: { type: "plain_text", text: formatUsergroupOptionText(group) },
+              value: group.id
+            }))
+          }
+        });
+        if (filteredGroups.length > SLACK_STATIC_SELECT_MAX_OPTIONS) {
+          targetBlocks.push({
+            type: "context",
+            elements: [
+              {
+                type: "mrkdwn",
+                text: `該当 ${filteredGroups.length} 件のうち先頭 ${SLACK_STATIC_SELECT_MAX_OPTIONS} 件を表示しています。上の検索欄で絞り込めます。`
+              }
+            ]
+          });
+        }
+      } else {
+        const displayQuery =
+          usergroupQuery.length > USERGROUP_QUERY_MAX_LENGTH
+            ? `${usergroupQuery.slice(0, USERGROUP_QUERY_MAX_LENGTH - 1)}…`
+            : usergroupQuery;
+        targetBlocks.push({
+          type: "section",
+          text: {
+            type: "plain_text",
+            text: `「${displayQuery}」に一致するユーザグループが見つかりませんでした。`
+          }
+        });
+      }
     }
   } else {
     const channelElement: Record<string, unknown> = {
@@ -549,12 +610,13 @@ export const openAbsenceCalendarModal = async (
   );
 };
 
-const handleAbsenceCalendarTargetTypeChange = (
+const handleAbsenceCalendarModalAction = (
   config: AppConfig,
   payload: SlackInteractionPayload
 ): AbsenceCalendarInteractionResult => {
   const metadata = parseAbsenceCalendarMetadata(payload.view?.private_metadata ?? "");
   const viewId = payload.view?.id ?? "";
+  const viewHash = payload.view?.hash;
   if (!metadata || !viewId) {
     return { ok: true };
   }
@@ -564,8 +626,14 @@ const handleAbsenceCalendarTargetTypeChange = (
   }
 
   const action = payload.actions?.[0];
-  const nextTargetType = parseTargetType(action?.selected_option?.value);
+  const isQueryAction = action?.action_id === CALENDAR_USERGROUP_QUERY_ACTION_ID;
   const values = payload.view?.state?.values ?? {};
+  const nextTargetType: CalendarTargetType = isQueryAction
+    ? "usergroup"
+    : parseTargetType(action?.selected_option?.value);
+  const usergroupQuery = isQueryAction
+    ? (action?.value ?? parseTextInputValue(values[USERGROUP_QUERY_BLOCK_ID]?.[CALENDAR_USERGROUP_QUERY_ACTION_ID]))
+    : parseTextInputValue(values[USERGROUP_QUERY_BLOCK_ID]?.[CALENDAR_USERGROUP_QUERY_ACTION_ID]);
   const currentFrom = parseDateValue(values[START_BLOCK_ID]?.start_date);
   const currentTo = parseDateValue(values[END_BLOCK_ID]?.end_date);
   const currentChannel = parseSelectedChannel(values[CHANNEL_BLOCK_ID]?.notify_channel_select);
@@ -588,10 +656,12 @@ const handleAbsenceCalendarTargetTypeChange = (
             initialChannelId,
             targetType: nextTargetType,
             usergroups: usergroupList?.ok ? usergroupList.usergroups : undefined,
+            usergroupQuery: nextTargetType === "usergroup" ? usergroupQuery : undefined,
             usergroupsFetchFailed: usergroupList ? !usergroupList.ok : false,
             initialFrom: currentFrom || todayJst,
             initialTo: currentTo || todayJst
-          })
+          }),
+          viewHash
         );
       } catch (error) {
         console.warn(
@@ -745,9 +815,10 @@ export const handleAbsenceCalendarInteraction = async (
   if (
     payload.type === "block_actions" &&
     payload.view?.callback_id === ABSENCE_CALENDAR_MODAL_CALLBACK_ID &&
-    payload.actions?.[0]?.action_id === CALENDAR_TARGET_TYPE_ACTION_ID
+    (payload.actions?.[0]?.action_id === CALENDAR_TARGET_TYPE_ACTION_ID ||
+      payload.actions?.[0]?.action_id === CALENDAR_USERGROUP_QUERY_ACTION_ID)
   ) {
-    return handleAbsenceCalendarTargetTypeChange(config, payload);
+    return handleAbsenceCalendarModalAction(config, payload);
   }
   return { ok: true };
 };

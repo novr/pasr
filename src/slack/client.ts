@@ -41,3 +41,23 @@ export const slackApiPost = async <T>(
   });
   return parseSlackResponse<T>(method, res);
 };
+
+export const slackApiFormPost = async <T>(
+  config: AppConfig,
+  method: string,
+  payload: Record<string, string | number | boolean>
+): Promise<T> => {
+  const body = new URLSearchParams();
+  for (const [key, value] of Object.entries(payload)) {
+    body.set(key, String(value));
+  }
+  const res = await fetch(`https://slack.com/api/${method}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${config.slackBotToken}`,
+      "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+    },
+    body: body.toString()
+  });
+  return parseSlackResponse<T>(method, res);
+};
