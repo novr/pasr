@@ -1,5 +1,5 @@
 import type { AppConfig } from "../config";
-import { SlackApiError, slackApiFormPost, slackApiPost } from "./client";
+import { SlackApiError, slackApiFormPost } from "./client";
 
 type UsergroupUsersListResponse = {
   users?: string[];
@@ -147,10 +147,177 @@ const updateUsergroupMembers = async (
   groupId: string,
   userIds: string[]
 ): Promise<void> => {
-  await slackApiPost(config, "usergroups.users.update", {
+  await slackApiFormPost(config, "usergroups.users.update", {
     usergroup: groupId,
     users: toUsersCsv(userIds)
   });
+};
+
+const NON_RETRYABLE_SLACK_ERRORS = new Set([
+  "missing_scope",
+  "not_authed",
+  "invalid_auth",
+  "account_inactive",
+  "token_revoked",
+  "no_such_subteam",
+  "paid_teams_only",
+  "permission_denied"
+]);
+
+const INVALID_USER_SLACK_ERRORS = new Set(["invalid_users", "user_not_found"]);
+
+const isNonRetryableSlackError = (error: unknown): boolean =>
+  error instanceof SlackApiError && NON_RETRYABLE_SLACK_ERRORS.has(error.slackError);
+
+const isInvalidUserSlackError = (error: unknown): boolean =>
+  error instanceof SlackApiError && INVALID_USER_SLACK_ERRORS.has(error.slackError);
+
+const findMissingUserIds = (current: string[], targetUserIds: string[]): string[] => {
+  const currentSet = new Set(current);
+  return targetUserIds.filter((id) => !currentSet.has(id));
+};
+
+const logUsergroupSynced = (
+  usergroupId: string,
+  addedCount: number,
+  totalCount: number,
+  options?: { runId?: string; failedCount?: number }
+): void => {
+  console.log(
+    JSON.stringify({
+      level: "info",
+      event: "pasr_usergroup_synced",
+      ...(options?.runId ? { run_id: options.runId } : {}),
+      usergroup_id: usergroupId,
+      added_count: addedCount,
+      ...(options?.failedCount ? { failed_count: options.failedCount } : {}),
+      total_count: totalCount
+    })
+  );
+};
+
+const warnUsergroupSyncUserFailed = (
+  usergroupId: string,
+  userId: string,
+  error: unknown,
+  runId?: string
+): void => {
+  const payload: Record<string, unknown> = {
+    level: "warn",
+    event: "pasr_usergroup_sync_user_failed",
+    ...(runId ? { run_id: runId } : {}),
+    usergroup_id: usergroupId,
+    user_id: userId
+  };
+  if (error instanceof SlackApiError) {
+    payload.slack_error = error.slackError;
+    payload.slack_method = error.method;
+  } else {
+    payload.message = error instanceof Error ? error.message : String(error);
+  }
+  console.warn(JSON.stringify(payload));
+};
+
+const warnUsergroupSyncFailed = (
+  usergroupId: string,
+  targetCount: number,
+  error: unknown,
+  retried: boolean,
+  runId?: string
+): void => {
+  const payload: Record<string, unknown> = {
+    level: "warn",
+    event: "pasr_usergroup_sync_failed",
+    ...(runId ? { run_id: runId } : {}),
+    usergroup_id: usergroupId,
+    target_count: targetCount,
+    retried
+  };
+  if (error instanceof SlackApiError) {
+    payload.slack_error = error.slackError;
+    payload.slack_method = error.method;
+  } else {
+    payload.message = error instanceof Error ? error.message : String(error);
+  }
+  console.warn(JSON.stringify(payload));
+};
+
+const syncMissingUsersIndividually = async (
+  config: AppConfig,
+  groupId: string,
+  initialMembers: string[],
+  missingUserIds: string[],
+  runId?: string
+): Promise<void> => {
+  let workingMembers = [...initialMembers];
+  let addedCount = 0;
+  let failedCount = 0;
+
+  for (const userId of missingUserIds) {
+    const nextMembers = mergeUserIds(workingMembers, userId);
+    try {
+      await updateUsergroupMembers(config, groupId, nextMembers);
+      workingMembers = nextMembers;
+      addedCount += 1;
+    } catch (error) {
+      if (isInvalidUserSlackError(error)) {
+        failedCount += 1;
+        warnUsergroupSyncUserFailed(groupId, userId, error, runId);
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  if (addedCount > 0) {
+    logUsergroupSynced(groupId, addedCount, workingMembers.length, { runId, failedCount });
+  }
+};
+
+export const syncPasrUsersUsergroup = async (
+  config: AppConfig,
+  activeUserIds: string[],
+  options?: { runId?: string }
+): Promise<void> => {
+  const groupId = config.pasrUsersUsergroupId;
+  if (!groupId) return;
+
+  const uniqueTargets = [...new Set(activeUserIds.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueTargets.length === 0) return;
+
+  const runId = options?.runId;
+  let retried = false;
+  try {
+    const current = await listUsergroupMembers(config, groupId);
+    const missing = findMissingUserIds(current, uniqueTargets);
+    if (missing.length === 0) return;
+
+    const merged = [...current, ...missing];
+    try {
+      await updateUsergroupMembers(config, groupId, merged);
+      logUsergroupSynced(groupId, missing.length, merged.length, { runId });
+    } catch (firstError) {
+      if (isNonRetryableSlackError(firstError)) {
+        throw firstError;
+      }
+      retried = true;
+      const refreshed = await listUsergroupMembers(config, groupId);
+      const refreshedMissing = findMissingUserIds(refreshed, uniqueTargets);
+      if (refreshedMissing.length === 0) return;
+
+      // Isolate invalid/deactivated users so one bad ID does not block the rest of the batch.
+      if (isInvalidUserSlackError(firstError) && refreshedMissing.length > 1) {
+        await syncMissingUsersIndividually(config, groupId, refreshed, refreshedMissing, runId);
+        return;
+      }
+
+      const refreshedMerged = [...refreshed, ...refreshedMissing];
+      await updateUsergroupMembers(config, groupId, refreshedMerged);
+      logUsergroupSynced(groupId, refreshedMissing.length, refreshedMerged.length, { runId });
+    }
+  } catch (error) {
+    warnUsergroupSyncFailed(groupId, uniqueTargets.length, error, retried, runId);
+  }
 };
 
 export const addUserToPasrUsergroup = async (config: AppConfig, userId: string): Promise<void> => {
@@ -168,7 +335,10 @@ export const addUserToPasrUsergroup = async (config: AppConfig, userId: string):
 
     try {
       await attemptUpdate(current);
-    } catch {
+    } catch (firstError) {
+      if (isNonRetryableSlackError(firstError)) {
+        throw firstError;
+      }
       retried = true;
       const refreshed = await listUsergroupMembers(config, groupId);
       if (refreshed.includes(userId)) return;

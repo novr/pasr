@@ -8,10 +8,16 @@ import * as jpHolidays from "../domain/jp-holidays";
 import * as jstDate from "../domain/jst-date";
 import { runDailyNotify } from "./daily-notify";
 
-const { postChannelMessageMock, updateChannelMessageMock, openDirectMessageMock } = vi.hoisted(() => ({
+const {
+  postChannelMessageMock,
+  updateChannelMessageMock,
+  openDirectMessageMock,
+  syncPasrUsersUsergroupMock
+} = vi.hoisted(() => ({
   postChannelMessageMock: vi.fn(async () => ({ ok: true, ts: "123.456" })),
   updateChannelMessageMock: vi.fn(async () => ({ ok: true, ts: "123.456" })),
-  openDirectMessageMock: vi.fn(async () => "D_DM")
+  openDirectMessageMock: vi.fn(async () => "D_DM"),
+  syncPasrUsersUsergroupMock: vi.fn(async () => undefined)
 }));
 
 vi.mock("../slack/api", () => ({
@@ -20,6 +26,10 @@ vi.mock("../slack/api", () => ({
     updateChannelMessage: updateChannelMessageMock,
     openDirectMessage: openDirectMessageMock
   }
+}));
+
+vi.mock("../slack/usergroup", () => ({
+  syncPasrUsersUsergroup: syncPasrUsersUsergroupMock
 }));
 
 describe("runDailyNotify", () => {
@@ -601,5 +611,52 @@ describe("runDailyNotify", () => {
     await runDailyNotify(config, { runId: "run_time_end", trigger: "manual" });
     expect(textFor("C_TIME")).toContain("13:00まで");
     expect(textFor("C_TIME")).not.toContain("18:00");
+  });
+
+  it("syncs @pasr_users only on business-day scheduled runs with active members", async () => {
+    const kv = createMockKv();
+    const config = createTestConfig(kv, { pasrUsersUsergroupId: "S_GROUP" });
+    await upsertMemberMaster(config, {
+      targetUser: "U_ACTIVE_1",
+      active: true,
+      defaultNotifyChannels: [],
+      defaultNotifyUsers: [],
+      defaultRegistrationNotify: "none"
+    });
+    await upsertMemberMaster(config, {
+      targetUser: "U_INACTIVE",
+      active: false,
+      defaultNotifyChannels: [],
+      defaultNotifyUsers: [],
+      defaultRegistrationNotify: "none"
+    });
+    await createAbsence(config, {
+      targetUser: "U_FROM_ABSENCE",
+      startDate: "2026-06-24",
+      endDate: "2026-06-24",
+      notifyChannels: ["C1"],
+      notifyUsers: [],
+      absenceType: "absence"
+    });
+
+    await runDailyNotify(config, { runId: "run_manual_sync", trigger: "manual" });
+    expect(syncPasrUsersUsergroupMock).not.toHaveBeenCalled();
+
+    await runDailyNotify(config, { runId: "run_scheduled_sync", trigger: "scheduled" });
+    expect(syncPasrUsersUsergroupMock).toHaveBeenCalledOnce();
+    expect(syncPasrUsersUsergroupMock).toHaveBeenCalledWith(
+      config,
+      ["U_ACTIVE_1", "U_FROM_ABSENCE"],
+      { runId: "run_scheduled_sync" }
+    );
+
+    syncPasrUsersUsergroupMock.mockClear();
+    const skipSpy = vi.spyOn(jpHolidays, "getScheduledSkipReason");
+    for (const reason of ["weekend", "holiday", "data_stale"] as const) {
+      skipSpy.mockReturnValueOnce(reason);
+      await runDailyNotify(config, { runId: `run_${reason}_sync`, trigger: "scheduled" });
+      expect(syncPasrUsersUsergroupMock).not.toHaveBeenCalled();
+    }
+    skipSpy.mockRestore();
   });
 });
