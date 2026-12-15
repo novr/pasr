@@ -66,7 +66,7 @@
 
 ## User Group（任意）
 
-- `resolveMasterContext` で**初回** master 作成時のみ追加。daily のみ作成・既存ユーザーのバックフィルなし
+- `resolveMasterContext` で**初回** master 作成時に追加。さらに `scheduled` の平日 daily で `member_master` の active ユーザーを不足分マージ同期（失敗は隔離し daily 全体は継続）
 
 ## セキュリティ・実装
 

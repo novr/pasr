@@ -18,6 +18,7 @@ import { checkDbSchema } from "../db/schema-check";
 import { postOpsReport } from "./ops-report";
 import { syncTodayAbsenceStatus } from "./status-sync";
 import { slackApi } from "../slack/api";
+import { syncPasrUsersUsergroup } from "../slack/usergroup";
 import {
   writeLastRunSummary,
   readPostedDirectMessageTs,
@@ -490,6 +491,13 @@ export const runDailyNotify = async (
         message: error instanceof Error ? error.message : String(error)
       })
     );
+  }
+
+  if (!scheduledOpsOnly && context.trigger === "scheduled") {
+    const activeUserIds = [...memberMasterMap.values()]
+      .filter((member) => member.active)
+      .map((member) => member.targetUser);
+    await syncPasrUsersUsergroup(config, activeUserIds, { runId: context.runId });
   }
 
   return result;
