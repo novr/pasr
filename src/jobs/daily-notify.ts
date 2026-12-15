@@ -416,13 +416,6 @@ export const runDailyNotify = async (
     statusSyncResult = await syncTodayAbsenceStatus(config, context, dmCandidateRecords, day);
     result.errors += statusSyncResult.statusErrors;
 
-    if (context.trigger === "scheduled") {
-      const activeUserIds = [...memberMasterMap.values()]
-        .filter((member) => member.active)
-        .map((member) => member.targetUser);
-      await syncPasrUsersUsergroup(config, activeUserIds, { runId: context.runId });
-    }
-
     await deleteEndedAbsences(config, context, result, day);
   }
 
@@ -498,6 +491,13 @@ export const runDailyNotify = async (
         message: error instanceof Error ? error.message : String(error)
       })
     );
+  }
+
+  if (!scheduledOpsOnly && context.trigger === "scheduled") {
+    const activeUserIds = [...memberMasterMap.values()]
+      .filter((member) => member.active)
+      .map((member) => member.targetUser);
+    await syncPasrUsersUsergroup(config, activeUserIds, { runId: context.runId });
   }
 
   return result;

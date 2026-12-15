@@ -613,9 +613,12 @@ describe("runDailyNotify", () => {
     expect(textFor("C_TIME")).not.toContain("18:00");
   });
 
-  it("syncs @pasr_users only on business-day scheduled runs with active members", async () => {
+  it("syncs @pasr_users only on business-day scheduled runs with active members after ops report", async () => {
     const kv = createMockKv();
-    const config = createTestConfig(kv, { pasrUsersUsergroupId: "S_GROUP" });
+    const config = createTestConfig(kv, {
+      pasrUsersUsergroupId: "S_GROUP",
+      opsChannelId: "C_OPS"
+    });
     await upsertMemberMaster(config, {
       targetUser: "U_ACTIVE_1",
       active: true,
@@ -642,6 +645,7 @@ describe("runDailyNotify", () => {
     await runDailyNotify(config, { runId: "run_manual_sync", trigger: "manual" });
     expect(syncPasrUsersUsergroupMock).not.toHaveBeenCalled();
 
+    postChannelMessageMock.mockClear();
     await runDailyNotify(config, { runId: "run_scheduled_sync", trigger: "scheduled" });
     expect(syncPasrUsersUsergroupMock).toHaveBeenCalledOnce();
     expect(syncPasrUsersUsergroupMock).toHaveBeenCalledWith(
@@ -649,6 +653,9 @@ describe("runDailyNotify", () => {
       ["U_ACTIVE_1", "U_FROM_ABSENCE"],
       { runId: "run_scheduled_sync" }
     );
+    const opsCallOrder = postChannelMessageMock.mock.invocationCallOrder.at(-1) ?? 0;
+    const syncCallOrder = syncPasrUsersUsergroupMock.mock.invocationCallOrder[0] ?? 0;
+    expect(syncCallOrder).toBeGreaterThan(opsCallOrder);
 
     syncPasrUsersUsergroupMock.mockClear();
     const skipSpy = vi.spyOn(jpHolidays, "getScheduledSkipReason");

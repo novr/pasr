@@ -161,7 +161,9 @@ const NON_RETRYABLE_SLACK_ERRORS = new Set([
   "token_revoked",
   "no_such_subteam",
   "paid_teams_only",
-  "permission_denied"
+  "permission_denied",
+  "subteam_max_users_exceeded",
+  "users_list_not_supplied"
 ]);
 
 const INVALID_USER_SLACK_ERRORS = new Set(["invalid_users", "user_not_found"]);
@@ -249,28 +251,30 @@ const syncMissingUsersIndividually = async (
   missingUserIds: string[],
   runId?: string
 ): Promise<void> => {
-  let workingMembers = [...initialMembers];
+  let workingMembers = [...new Set(initialMembers)];
   let addedCount = 0;
   let failedCount = 0;
 
-  for (const userId of missingUserIds) {
-    const nextMembers = mergeUserIds(workingMembers, userId);
-    try {
-      await updateUsergroupMembers(config, groupId, nextMembers);
-      workingMembers = nextMembers;
-      addedCount += 1;
-    } catch (error) {
-      if (isInvalidUserSlackError(error)) {
-        failedCount += 1;
-        warnUsergroupSyncUserFailed(groupId, userId, error, runId);
-        continue;
+  try {
+    for (const userId of missingUserIds) {
+      const nextMembers = mergeUserIds(workingMembers, userId);
+      try {
+        await updateUsergroupMembers(config, groupId, nextMembers);
+        workingMembers = nextMembers;
+        addedCount += 1;
+      } catch (error) {
+        if (isInvalidUserSlackError(error)) {
+          failedCount += 1;
+          warnUsergroupSyncUserFailed(groupId, userId, error, runId);
+          continue;
+        }
+        throw error;
       }
-      throw error;
     }
-  }
-
-  if (addedCount > 0) {
-    logUsergroupSynced(groupId, addedCount, workingMembers.length, { runId, failedCount });
+  } finally {
+    if (addedCount > 0 || failedCount > 0) {
+      logUsergroupSynced(groupId, addedCount, workingMembers.length, { runId, failedCount });
+    }
   }
 };
 
@@ -288,7 +292,7 @@ export const syncPasrUsersUsergroup = async (
   const runId = options?.runId;
   let retried = false;
   try {
-    const current = await listUsergroupMembers(config, groupId);
+    const current = [...new Set(await listUsergroupMembers(config, groupId))];
     const missing = findMissingUserIds(current, uniqueTargets);
     if (missing.length === 0) return;
 
@@ -301,7 +305,7 @@ export const syncPasrUsersUsergroup = async (
         throw firstError;
       }
       retried = true;
-      const refreshed = await listUsergroupMembers(config, groupId);
+      const refreshed = [...new Set(await listUsergroupMembers(config, groupId))];
       const refreshedMissing = findMissingUserIds(refreshed, uniqueTargets);
       if (refreshedMissing.length === 0) return;
 
@@ -322,15 +326,16 @@ export const syncPasrUsersUsergroup = async (
 
 export const addUserToPasrUsergroup = async (config: AppConfig, userId: string): Promise<void> => {
   const groupId = config.pasrUsersUsergroupId;
-  if (!groupId) return;
+  const trimmedUserId = userId.trim();
+  if (!groupId || !trimmedUserId) return;
 
   let retried = false;
   try {
-    const current = await listUsergroupMembers(config, groupId);
-    if (current.includes(userId)) return;
+    const current = [...new Set(await listUsergroupMembers(config, groupId))];
+    if (current.includes(trimmedUserId)) return;
 
     const attemptUpdate = async (members: string[]) => {
-      await updateUsergroupMembers(config, groupId, mergeUserIds(members, userId));
+      await updateUsergroupMembers(config, groupId, mergeUserIds(members, trimmedUserId));
     };
 
     try {
@@ -340,11 +345,11 @@ export const addUserToPasrUsergroup = async (config: AppConfig, userId: string):
         throw firstError;
       }
       retried = true;
-      const refreshed = await listUsergroupMembers(config, groupId);
-      if (refreshed.includes(userId)) return;
+      const refreshed = [...new Set(await listUsergroupMembers(config, groupId))];
+      if (refreshed.includes(trimmedUserId)) return;
       await attemptUpdate(refreshed);
     }
   } catch (error) {
-    warnUsergroupAddFailed(userId, groupId, error, retried);
+    warnUsergroupAddFailed(trimmedUserId, groupId, error, retried);
   }
 };

@@ -36,9 +36,12 @@ describe("addUserToPasrUsergroup", () => {
     slackApiFormPostMock.mockReset();
   });
 
-  it("skips API calls when usergroup id is unset", async () => {
-    const config = createTestConfig(createMockKv());
-    await addUserToPasrUsergroup(config, "U_NEW");
+  it("skips API calls when usergroup id is unset or userId is blank", async () => {
+    await addUserToPasrUsergroup(createTestConfig(createMockKv()), "U_NEW");
+    await addUserToPasrUsergroup(
+      createTestConfig(createMockKv(), { pasrUsersUsergroupId: "S_GROUP" }),
+      "   "
+    );
     expect(slackApiFormPostMock).not.toHaveBeenCalled();
   });
 
@@ -280,6 +283,79 @@ describe("syncPasrUsersUsergroup", () => {
     expect(logged.event).toBe("pasr_usergroup_sync_failed");
     expect(logged.slack_error).toBe("internal_error");
     expect(logged.retried).toBe(true);
+    warnSpy.mockRestore();
+  });
+
+  it("logs partial progress when per-user fallback aborts on a non-user error", async () => {
+    const config = createTestConfig(createMockKv(), { pasrUsersUsergroupId: "S_GROUP" });
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    slackApiFormPostMock
+      .mockResolvedValueOnce({ users: ["U1"] })
+      .mockRejectedValueOnce(new SlackApiError("usergroups.users.update", "invalid_users"))
+      .mockResolvedValueOnce({ users: ["U1"] })
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(new Error("Slack API HTTP error (usergroups.users.update): 429"));
+
+    await expect(
+      syncPasrUsersUsergroup(config, ["U1", "U2", "U3"], { runId: "run_partial" })
+    ).resolves.toBeUndefined();
+
+    expect(logSpy).toHaveBeenCalledOnce();
+    const synced = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as {
+      event: string;
+      run_id: string;
+      added_count: number;
+      total_count: number;
+    };
+    expect(synced.event).toBe("pasr_usergroup_synced");
+    expect(synced.run_id).toBe("run_partial");
+    expect(synced.added_count).toBe(1);
+    expect(synced.total_count).toBe(2);
+
+    expect(warnSpy).toHaveBeenCalledOnce();
+    const failed = JSON.parse(String(warnSpy.mock.calls[0]?.[0])) as {
+      event: string;
+      run_id: string;
+      message: string;
+    };
+    expect(failed.event).toBe("pasr_usergroup_sync_failed");
+    expect(failed.run_id).toBe("run_partial");
+    expect(failed.message).toContain("429");
+
+    logSpy.mockRestore();
+    warnSpy.mockRestore();
+  });
+
+  it("logs zero-added summary when all fallback users fail as invalid", async () => {
+    const config = createTestConfig(createMockKv(), { pasrUsersUsergroupId: "S_GROUP" });
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    slackApiFormPostMock
+      .mockResolvedValueOnce({ users: ["U1"] })
+      .mockRejectedValueOnce(new SlackApiError("usergroups.users.update", "invalid_users"))
+      .mockResolvedValueOnce({ users: ["U1"] })
+      .mockRejectedValueOnce(new SlackApiError("usergroups.users.update", "invalid_users"))
+      .mockRejectedValueOnce(new SlackApiError("usergroups.users.update", "user_not_found"));
+
+    await expect(
+      syncPasrUsersUsergroup(config, ["U1", "U_BAD_1", "U_BAD_2"], { runId: "run_all_bad" })
+    ).resolves.toBeUndefined();
+
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+    expect(logSpy).toHaveBeenCalledOnce();
+    const synced = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as {
+      event: string;
+      added_count: number;
+      failed_count: number;
+      total_count: number;
+    };
+    expect(synced.event).toBe("pasr_usergroup_synced");
+    expect(synced.added_count).toBe(0);
+    expect(synced.failed_count).toBe(2);
+    expect(synced.total_count).toBe(1);
+
+    logSpy.mockRestore();
     warnSpy.mockRestore();
   });
 });
