@@ -67,12 +67,14 @@ import {
   buildCalendarDmAckMessage,
   CALENDAR_DM_MAX_THREAD_MESSAGES,
   CALENDAR_DM_TEXT_MAX,
+  CALENDAR_GROUP_BY_ACTION_ID,
   CALENDAR_TARGET_TYPE_ACTION_ID,
   CALENDAR_USERGROUP_SELECT_ACTION_ID,
   CHANNEL_BLOCK_ID,
   deliverAbsenceCalendarToDm,
   END_BLOCK_ID,
   filterUsergroupsByQuery,
+  GROUP_BY_BLOCK_ID,
   handleAbsenceCalendarInteraction,
   START_BLOCK_ID,
   TARGET_TYPE_BLOCK_ID,
@@ -760,5 +762,154 @@ describe("handleAbsenceCalendarInteraction", () => {
       }
     });
     expect(failedFetch.options).toEqual([]);
+  });
+
+  it("includes group_by radio buttons in modal and preserves selection on target_type toggle", async () => {
+    const view = buildAbsenceCalendarModalView({
+      userId: "U1",
+      responseUrl: "",
+      todayJst: "2026-08-05"
+    });
+    const blocks = view.blocks as Array<Record<string, unknown>>;
+    const groupByBlock = blocks.find((block) => block.block_id === GROUP_BY_BLOCK_ID);
+    expect(groupByBlock).toBeDefined();
+    const element = groupByBlock?.element as Record<string, unknown>;
+    expect(element.action_id).toBe(CALENDAR_GROUP_BY_ACTION_ID);
+    expect((element.initial_option as Record<string, unknown>).value).toBe("day");
+
+    updateModalMock.mockClear();
+    const config = createTestConfig(createMockKv());
+    const toggled = await handleAbsenceCalendarInteraction(config, {
+      type: "block_actions",
+      user: { id: "U1" },
+      actions: [
+        {
+          action_id: CALENDAR_TARGET_TYPE_ACTION_ID,
+          selected_option: { value: "usergroup" }
+        }
+      ],
+      view: {
+        id: "V1",
+        hash: "H1",
+        callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({ userId: "U1", responseUrl: "" }),
+        state: {
+          values: {
+            [GROUP_BY_BLOCK_ID]: {
+              [CALENDAR_GROUP_BY_ACTION_ID]: { selected_option: { value: "user" } }
+            },
+            [START_BLOCK_ID]: { start_date: { selected_date: "2026-08-10" } },
+            [END_BLOCK_ID]: { end_date: { selected_date: "2026-08-20" } }
+          }
+        }
+      }
+    });
+    expect(toggled.ok).toBe(true);
+    await toggled.followUp?.();
+    expect(updateModalMock).toHaveBeenCalledTimes(1);
+    const updatedView = updateModalMock.mock.calls[0]?.[2] as { blocks: Array<Record<string, unknown>> };
+    const updatedGroupByBlock = updatedView.blocks.find((block) => block.block_id === GROUP_BY_BLOCK_ID);
+    const updatedElement = updatedGroupByBlock?.element as Record<string, unknown>;
+    expect((updatedElement.initial_option as Record<string, unknown>).value).toBe("user");
+  });
+
+  it("delivers user-grouped calendar when groupBy is user", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-05T00:30:00+09:00"));
+    try {
+      const config = createTestConfig(createMockKv());
+      await createAbsence(config, {
+        itemId: "A1",
+        targetUser: "U1",
+        startDate: "2026-08-10",
+        endDate: "2026-08-11",
+        notifyChannels: ["C1"],
+        notifyUsers: [],
+        note: "有給"
+      });
+      await createAbsence(config, {
+        itemId: "A2",
+        targetUser: "U1",
+        startDate: "2026-08-14",
+        endDate: "2026-08-14",
+        notifyChannels: ["C1"],
+        notifyUsers: [],
+        note: "通院"
+      });
+
+      const delivery = await buildAbsenceCalendarDmDelivery(config, {
+        channelId: "C1",
+        from: "2026-08-10",
+        to: "2026-08-20",
+        todayJst: "2026-08-05",
+        groupBy: "user"
+      });
+      expect(typeof delivery).not.toBe("string");
+      if (typeof delivery === "string") return;
+      expect(delivery.parentText).toBe("<#C1> の不在カレンダー (2026-08-10 〜 2026-08-20 JST)（人別）: 2件 / 1人");
+      expect(delivery.threadTexts).toEqual([
+        "*<@U1>*\n• 2026-08-10 (月) 〜 2026-08-11 (火) 有給\n• 2026-08-14 (金) 通院"
+      ]);
+
+      postChannelMessageMock.mockClear();
+      const submitted = await handleAbsenceCalendarInteraction(config, {
+        type: "view_submission",
+        user: { id: "U9" },
+        view: {
+          callback_id: ABSENCE_CALENDAR_MODAL_CALLBACK_ID,
+          private_metadata: JSON.stringify({ userId: "U9", responseUrl: "" }),
+          state: {
+            values: {
+              [TARGET_TYPE_BLOCK_ID]: {
+                [CALENDAR_TARGET_TYPE_ACTION_ID]: { selected_option: { value: "channel" } }
+              },
+              [GROUP_BY_BLOCK_ID]: {
+                [CALENDAR_GROUP_BY_ACTION_ID]: { selected_option: { value: "user" } }
+              },
+              [START_BLOCK_ID]: { start_date: { selected_date: "2026-08-10" } },
+              [END_BLOCK_ID]: { end_date: { selected_date: "2026-08-20" } },
+              [CHANNEL_BLOCK_ID]: { notify_channel_select: { selected_conversation: "C1" } }
+            }
+          }
+        }
+      });
+      expect(submitted.ok).toBe(true);
+      await submitted.followUp?.();
+      expect(postChannelMessageMock).toHaveBeenCalledWith(
+        config,
+        "D_DM",
+        "<#C1> の不在カレンダー (2026-08-10 〜 2026-08-20 JST)（人別）: 2件 / 1人"
+      );
+
+      const emptyUserDelivery = await buildAbsenceCalendarDmDelivery(config, {
+        channelId: "C999",
+        from: "2026-08-10",
+        to: "2026-08-20",
+        todayJst: "2026-08-05",
+        groupBy: "user"
+      });
+      expect(typeof emptyUserDelivery).not.toBe("string");
+      if (typeof emptyUserDelivery === "string") return;
+      expect(emptyUserDelivery.parentText).toBe(
+        "<#C999> の不在カレンダー (2026-08-10 〜 2026-08-20 JST)（人別）: 0件\n（該当なし）"
+      );
+      expect(emptyUserDelivery.threadTexts).toEqual([]);
+
+      const usergroupDelivery = await buildAbsenceCalendarDmDelivery(config, {
+        targetType: "usergroup",
+        usergroupId: "SGROUP1",
+        from: "2026-08-10",
+        to: "2026-08-20",
+        todayJst: "2026-08-05",
+        groupBy: "user"
+      });
+      expect(typeof usergroupDelivery).not.toBe("string");
+      if (typeof usergroupDelivery === "string") return;
+      expect(usergroupDelivery.parentText).toBe(
+        "<!subteam^SGROUP1> の不在カレンダー (2026-08-10 〜 2026-08-20 JST)（人別）: 2件 / 1人"
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
