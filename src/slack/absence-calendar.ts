@@ -6,7 +6,10 @@ import {
 import { checkDbSchema } from "../db/schema-check";
 import {
   flattenAbsenceCalendarDayGroups,
-  groupAbsencesByJstDay
+  flattenAbsenceCalendarUserGroups,
+  groupAbsencesByJstDay,
+  groupAbsencesByUser,
+  type AbsenceCalendarGroupBy
 } from "../domain/absence-calendar-view";
 import {
   formatAbsenceRangeValidationError,
@@ -27,6 +30,7 @@ import {
 
 export const ABSENCE_CALENDAR_MODAL_CALLBACK_ID = "pasr_absence_calendar";
 export const CALENDAR_TARGET_TYPE_ACTION_ID = "calendar_target_type";
+export const CALENDAR_GROUP_BY_ACTION_ID = "calendar_group_by";
 export const CALENDAR_USERGROUP_SELECT_ACTION_ID = "calendar_usergroup_select";
 
 export const CALENDAR_DM_TEXT_MAX = 12_000;
@@ -37,6 +41,7 @@ const SLACK_SELECT_MAX_OPTIONS = 100;
 const SLACK_OPTION_TEXT_MAX = 75;
 
 export const TARGET_TYPE_BLOCK_ID = "target_type_block";
+export const GROUP_BY_BLOCK_ID = "group_by_block";
 export const START_BLOCK_ID = "start_block";
 export const END_BLOCK_ID = "end_block";
 export const CHANNEL_BLOCK_ID = "channel_block";
@@ -137,6 +142,9 @@ const parseSelectedOptionValue = (value: unknown): string => {
 const parseTargetType = (value: string | undefined): CalendarTargetType =>
   value === "usergroup" ? "usergroup" : "channel";
 
+const parseGroupBy = (value: string | undefined): AbsenceCalendarGroupBy =>
+  value === "user" ? "user" : "day";
+
 const parseAbsenceCalendarMetadata = (raw: string): AbsenceCalendarMetadata | undefined => {
   try {
     const parsed = JSON.parse(raw) as Partial<AbsenceCalendarMetadata>;
@@ -195,6 +203,7 @@ export type AbsenceCalendarDmDeliveryParams =
       from: string;
       to: string;
       todayJst: string;
+      groupBy?: AbsenceCalendarGroupBy;
     }
   | {
       targetType: "usergroup";
@@ -202,6 +211,7 @@ export type AbsenceCalendarDmDeliveryParams =
       from: string;
       to: string;
       todayJst: string;
+      groupBy?: AbsenceCalendarGroupBy;
     };
 
 export const buildAbsenceCalendarDmDelivery = async (
@@ -258,14 +268,26 @@ export const buildAbsenceCalendarDmDelivery = async (
     );
     headerBase = `<#${params.channelId}> の不在カレンダー (${params.from} 〜 ${params.to} JST)`;
   }
+  const groupBy: AbsenceCalendarGroupBy = params.groupBy === "user" ? "user" : "day";
+  const groupBySuffix = groupBy === "user" ? "（人別）" : "";
   const totalCount = records.length;
   if (totalCount === 0) {
     return {
-      parentText: `${headerBase}: 0件\n（該当なし）`,
+      parentText: `${headerBase}${groupBySuffix}: 0件\n（該当なし）`,
       threadTexts: [],
       totalCount,
       truncated: false
     };
+  }
+
+  if (groupBy === "user") {
+    const groups = groupAbsencesByUser(records, params.from, params.to);
+    const totalUsers = groups.length;
+    const parentText = `${headerBase}（人別）: ${totalCount}件 / ${totalUsers}人`;
+    const { threadTexts, truncated } = buildCalendarThreadTexts(
+      flattenAbsenceCalendarUserGroups(groups)
+    );
+    return { parentText, threadTexts, totalCount, truncated };
   }
 
   const groups = groupAbsencesByJstDay(records, params.from, params.to);
@@ -412,12 +434,14 @@ export const buildAbsenceCalendarModalView = (params: {
   todayJst: string;
   initialChannelId?: string;
   targetType?: CalendarTargetType;
+  initialGroupBy?: AbsenceCalendarGroupBy;
   usergroups?: SlackUsergroupOption[];
   usergroupsFetchFailed?: boolean;
   initialFrom?: string;
   initialTo?: string;
 }): Record<string, unknown> => {
   const targetType: CalendarTargetType = params.targetType ?? "channel";
+  const groupBy: AbsenceCalendarGroupBy = params.initialGroupBy === "user" ? "user" : "day";
   const initialFrom = params.initialFrom || params.todayJst;
   const initialTo = params.initialTo || params.todayJst;
 
@@ -428,6 +452,14 @@ export const buildAbsenceCalendarModalView = (params: {
   const usergroupTargetOption = {
     text: { type: "plain_text", text: "ユーザグループ" },
     value: "usergroup"
+  };
+  const dayGroupByOption = {
+    text: { type: "plain_text", text: "日付別" },
+    value: "day"
+  };
+  const userGroupByOption = {
+    text: { type: "plain_text", text: "人別" },
+    value: "user"
   };
 
   const contextText =
@@ -521,6 +553,17 @@ export const buildAbsenceCalendarModalView = (params: {
       },
       {
         type: "input",
+        block_id: GROUP_BY_BLOCK_ID,
+        label: { type: "plain_text", text: "出力形式" },
+        element: {
+          type: "radio_buttons",
+          action_id: CALENDAR_GROUP_BY_ACTION_ID,
+          initial_option: groupBy === "user" ? userGroupByOption : dayGroupByOption,
+          options: [dayGroupByOption, userGroupByOption]
+        }
+      },
+      {
+        type: "input",
         block_id: START_BLOCK_ID,
         label: { type: "plain_text", text: "開始日" },
         element: {
@@ -586,6 +629,9 @@ const handleAbsenceCalendarModalAction = (
   const action = payload.actions?.[0];
   const values = payload.view?.state?.values ?? {};
   const nextTargetType = parseTargetType(action?.selected_option?.value);
+  const currentGroupBy = parseGroupBy(
+    parseSelectedOptionValue(values[GROUP_BY_BLOCK_ID]?.[CALENDAR_GROUP_BY_ACTION_ID])
+  );
   const currentFrom = parseDateValue(values[START_BLOCK_ID]?.start_date);
   const currentTo = parseDateValue(values[END_BLOCK_ID]?.end_date);
   const currentChannel = parseSelectedChannel(values[CHANNEL_BLOCK_ID]?.notify_channel_select);
@@ -607,6 +653,7 @@ const handleAbsenceCalendarModalAction = (
             todayJst,
             initialChannelId,
             targetType: nextTargetType,
+            initialGroupBy: currentGroupBy,
             usergroups: usergroupList?.ok ? usergroupList.usergroups : undefined,
             usergroupsFetchFailed: usergroupList ? !usergroupList.ok : false,
             initialFrom: currentFrom || todayJst,
@@ -652,6 +699,9 @@ const handleAbsenceCalendarSubmission = async (
   const targetType: CalendarTargetType = selectedTargetType
     ? parseTargetType(selectedTargetType)
     : (metadata.targetType ?? "channel");
+  const groupBy: AbsenceCalendarGroupBy = parseGroupBy(
+    parseSelectedOptionValue(values[GROUP_BY_BLOCK_ID]?.[CALENDAR_GROUP_BY_ACTION_ID])
+  );
   const from = parseDateValue(values[START_BLOCK_ID]?.start_date);
   const to = parseDateValue(values[END_BLOCK_ID]?.end_date);
   const { day: todayJst } = getJstDateParts();
@@ -685,7 +735,8 @@ const handleAbsenceCalendarSubmission = async (
       usergroupId,
       from,
       to,
-      todayJst
+      todayJst,
+      groupBy
     };
   } else {
     const channelId = parseSelectedChannel(values[CHANNEL_BLOCK_ID]?.notify_channel_select);
@@ -704,7 +755,8 @@ const handleAbsenceCalendarSubmission = async (
       channelId,
       from,
       to,
-      todayJst
+      todayJst,
+      groupBy
     };
   }
 
